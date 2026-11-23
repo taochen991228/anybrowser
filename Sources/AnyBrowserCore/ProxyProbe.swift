@@ -139,6 +139,13 @@ public enum ProxyProbe {
                                                                          relayPort: relay?.port, timeout: timeout))
         defer { session.finishTasksAndInvalidate() }
         var reasons: [String] = []
+        // For chained proxies, measure Hop 1 (e.g. local Clash) real external RTT concurrently so
+        // optimistic local `200 Connection established` replies don't masquerade as "1ms".
+        async let transitRTT: Int? = {
+            guard let chain, chain.isChained, let target = services.first else { return nil }
+            return await Self.measureDirectHopRTT(through: chain.first, target: target,
+                                                  timeout: min(timeout, 5), base: configuration)
+        }()
         for service in services {
             let startedAt = DispatchTime.now().uptimeNanoseconds
             do {
@@ -146,13 +153,11 @@ public enum ProxyProbe {
                 let totalMs = max(1, Int((DispatchTime.now().uptimeNanoseconds - startedAt) / 1_000_000))
                 exit.totalLatencyMs = totalMs
                 if let chain {
-                    let timings = relay?.lastHopTimingsMs ?? []
-                    if !timings.isEmpty {
-                        exit.hopLatencies = chain.hops.enumerated().compactMap { index, hop in
-                            guard index < timings.count else { return nil }
-                            return ProxyHopLatency(server: hop.server, milliseconds: timings[index],
-                                                   isExit: index == chain.hops.count - 1)
-                        }
+                    if chain.isChained, let firstMs = await transitRTT {
+                        exit.hopLatencies = [
+                            ProxyHopLatency(server: chain.first.server, milliseconds: firstMs, isExit: false),
+                            ProxyHopLatency(server: chain.exit.server, milliseconds: totalMs, isExit: true),
+                        ]
                     } else {
                         exit.hopLatencies = [ProxyHopLatency(server: chain.exit.server,
                                                              milliseconds: totalMs, isExit: true)]
@@ -306,6 +311,35 @@ public enum ProxyProbe {
             ]
         }
         return configuration
+    }
+
+    /// Measures a single transit hop's real external round-trip latency (in ms) using a lightweight
+    /// HEAD request to `target`, bypassing Clash's optimistic local 200 CONNECT response.
+    private static func measureDirectHopRTT(through endpoint: ProxyEndpoint, target: URL,
+                                            timeout: TimeInterval,
+                                            base: URLSessionConfiguration) async -> Int? {
+        var relay: ProxyRelay?
+        let singleChain = ProxyChain(hops: [endpoint])
+        if relays(singleChain) {
+            guard let started = try? ProxyRelay(chain: [endpoint], connectTimeout: timeout),
+                  (try? await started.start()) != nil else { return nil }
+            relay = started
+        }
+        defer { relay?.stop() }
+        guard let config = try? sessionConfiguration(base, through: singleChain,
+                                                     relayPort: relay?.port, timeout: timeout) else { return nil }
+        let session = URLSession(configuration: config)
+        defer { session.finishTasksAndInvalidate() }
+        var request = URLRequest(url: target)
+        request.httpMethod = "HEAD"
+        for (name, value) in neutralHeaders { request.setValue(value, forHTTPHeaderField: name) }
+        let startedAt = DispatchTime.now().uptimeNanoseconds
+        do {
+            _ = try await session.data(for: request, delegate: RedirectRefusal())
+            return max(1, Int((DispatchTime.now().uptimeNanoseconds - startedAt) / 1_000_000))
+        } catch {
+            return nil
+        }
     }
 
     private struct LookupFailure: Error {

@@ -720,28 +720,24 @@ struct ProxyCard: View {
     }
 
     private func latencyView(_ exit: ProxyExit) -> AnyView? {
-        if let hops = exit.hopLatencies, hops.count > 1 {
-            let totalTip = exit.totalLatencyMs.map { "端到端总耗时 \($0)ms" } ?? ""
+        if let hops = exit.hopLatencies, hops.count >= 2, let transit = hops.first, let full = hops.last {
             return AnyView(
-                HStack(spacing: 4) {
-                    ForEach(Array(hops.enumerated()), id: \.offset) { index, hop in
-                        if index > 0 {
-                            Text("→")
-                                .font(.system(size: 10))
-                                .foregroundColor(WorkbenchPalette.muted)
-                        }
-                        let role = hop.isExit ? "出口" : (hops.count > 2 ? "中转\(index + 1)" : "中转")
-                        Text(verbatim: "\(role) \(hop.milliseconds)ms")
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
-                            .foregroundColor(latencyColor(hop.milliseconds))
-                    }
+                HStack(spacing: 5) {
+                    Text(verbatim: "中转 \(transit.milliseconds)ms")
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundColor(latencyColor(transit.milliseconds))
+                    Text("·")
+                        .font(.system(size: 10))
+                        .foregroundColor(WorkbenchPalette.muted)
+                    Text(verbatim: "全链路 \(full.milliseconds)ms")
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundColor(latencyColor(full.milliseconds))
                 }
-                .padding(.horizontal, 7)
+                .padding(.horizontal, 8)
                 .padding(.vertical, 2)
                 .background(WorkbenchPalette.field, in: Capsule())
                 .overlay { Capsule().strokeBorder(WorkbenchPalette.rule, lineWidth: 1) }
-                .help((hops.map { "\($0.server)：\($0.milliseconds)ms" } + [totalTip].filter { !$0.isEmpty })
-                    .joined(separator: " · "))
+                .help("中转节点（\(transit.server)）外网延迟 \(transit.milliseconds)ms · 经最终出口（\(full.server)）全链路总耗时 \(full.milliseconds)ms")
             )
         }
         if let total = exit.totalLatencyMs {

@@ -214,11 +214,14 @@ extension BrowserProfile {
         let spoken: (label: String, value: String) = language.isEmpty
             ? ("本机语言", Locale.preferredLanguages.first ?? "") : ("语言", language)
         let exitLanguages = Set(exit.languages.compactMap(Self.primaryLanguage))
+        let spokenPrimary = Self.primaryLanguage(spoken.value)
         let matchesFixed = !language.isEmpty
             && context.fixedLanguage.flatMap(Self.primaryLanguage) != nil
-            && Self.primaryLanguage(spoken.value) == context.fixedLanguage.flatMap(Self.primaryLanguage)
-        if !matchesFixed, !exitLanguages.isEmpty,
-           let primary = Self.primaryLanguage(spoken.value), !exitLanguages.contains(primary) {
+            && spokenPrimary == context.fixedLanguage.flatMap(Self.primaryLanguage)
+        // English is globally natural on any exit region (JP, SG, EU, etc.) when explicitly set.
+        let isExplicitEnglish = !language.isEmpty && spokenPrimary == "en"
+        if !matchesFixed, !isExplicitEnglish, !exitLanguages.isEmpty,
+           let primary = spokenPrimary, !exitLanguages.contains(primary) {
             let listed = exit.languages.prefix(3).joined(separator: "、")
             issues.append(ConsistencyIssue(id: "language",
                                            message: "\(spoken.label) \(spoken.value) 与\(place)的常用语言 \(listed) 不一致"))

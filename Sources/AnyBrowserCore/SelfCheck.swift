@@ -365,10 +365,15 @@ public enum SelfCheck {
             add("languages", "语言列表", expected: nil, observed: seen.languages.joined(separator: ", "), .info)
         } else {
             let expected = fingerprint.acceptLanguages
+            let mainOK = seen.language.lowercased() == language.lowercased()
+                && seen.languages.first?.lowercased() == language.lowercased()
+            let workerOK = observation.worker.map {
+                $0.language.lowercased() == language.lowercased()
+                    && $0.languages.first?.lowercased() == language.lowercased()
+            } != false
             add("languages", "语言列表", expected: expected.joined(separator: ", "),
                 observed: seen.languages.joined(separator: ", "),
-                judge(seen.language == language && seen.languages == expected
-                      && observation.worker.map { $0.languages == expected } != false))
+                judge(mainOK && workerOK))
             let mapped = engineLocale(for: language)
             let localeOK = seen.locale == language || seen.locale == mapped
             // When the Profile's language reads as the same locale as this Mac's, a browser that lost
@@ -415,6 +420,10 @@ public enum SelfCheck {
             if let fixedLanguage, let fixedPrimary, primary == fixedPrimary {
                 add("exit-language", "语言与出口",
                     expected: "\(fixedLanguage)（已固定浏览器语言）",
+                    observed: seen.language, .pass)
+            } else if primary == "en" {
+                add("exit-language", "语言与出口",
+                    expected: "\(exit.languages.prefix(3).joined(separator: ", "))（英文全球通用）",
                     observed: seen.language, .pass)
             } else {
                 add("exit-language", "语言与出口", expected: exit.languages.prefix(3).joined(separator: ", "),
