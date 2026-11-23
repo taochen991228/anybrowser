@@ -128,7 +128,9 @@ public enum ProxyProbe {
         let failures = RelayFailures()
         if let chain, relays(chain) {
             let started = try ProxyRelay(chain: chain.hops, connectTimeout: timeout)
-            started.failureHandler = { failure, _ in failures.record(failure) }
+            started.failureHandler = { [weak started] failure, _ in
+                failures.record(failure, detail: started?.lastFailureDetail)
+            }
             try await started.start()
             relay = started
         }
@@ -144,7 +146,7 @@ public enum ProxyProbe {
                 return exit
             } catch let failure as LookupFailure {
                 // What the relay saw of the proxy says more than how URLSession failed.
-                let reason = failures.take().map(Self.reason) ?? failure.reason
+                let reason = failures.take().map { Self.reason($0.failure, detail: $0.detail) } ?? failure.reason
                 if !reasons.contains(reason) { reasons.append(reason) }
             }
         }
@@ -203,10 +205,15 @@ public enum ProxyProbe {
         chain.isChained || relays(chain.exit)
     }
 
-    private static func reason(_ failure: ProxyRelay.Failure) -> String {
+    private static func reason(_ failure: ProxyRelay.Failure, detail: String? = nil) -> String {
         switch failure {
-        case .credentialsRejected: return "代理拒绝了用户名或密码"
-        case .credentialsRequired: return "代理要求登录，请在代理地址里填写用户名和密码"
+        case .credentialsRejected:
+            if let detail, !detail.isEmpty {
+                return "代理拒绝了用户名或密码（\(detail)）"
+            }
+            return "代理拒绝了用户名或密码"
+        case .credentialsRequired:
+            return "代理要求登录，请在代理地址里填写用户名和密码"
         case .unreachable(let reason): return "无法连接代理（\(reason)）"
         case .refused(let reason): return "代理拒绝了连接（\(reason)）"
         case .timedOut: return "代理没有及时响应"
@@ -217,15 +224,15 @@ public enum ProxyProbe {
     /// The relay's failures since the last lookup.
     private final class RelayFailures: @unchecked Sendable {
         private let lock = NSLock()
-        private var latest: ProxyRelay.Failure?
+        private var latest: (failure: ProxyRelay.Failure, detail: String?)?
 
-        func record(_ failure: ProxyRelay.Failure) {
+        func record(_ failure: ProxyRelay.Failure, detail: String? = nil) {
             lock.lock()
             defer { lock.unlock() }
-            latest = failure
+            latest = (failure, detail)
         }
 
-        func take() -> ProxyRelay.Failure? {
+        func take() -> (failure: ProxyRelay.Failure, detail: String?)? {
             lock.lock()
             defer { lock.unlock() }
             defer { latest = nil }

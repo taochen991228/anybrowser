@@ -72,6 +72,7 @@ public final class ProxyRelay: @unchecked Sendable {
     private var boundPort: Int?
     private var sessions: [ObjectIdentifier: Session] = [:]
     private var latestFailure: Failure?
+    private var latestFailureDetail: String?
     private var latestFailedHop: Int?
     private var gateState: GateState
     private var leaseTimer: DispatchWorkItem?
@@ -124,6 +125,9 @@ public final class ProxyRelay: @unchecked Sendable {
 
     /// The most recent failure, if any connection has failed.
     public var lastFailure: Failure? { locked { latestFailure } }
+
+    /// Optional extra detail from the upstream proxy (for instance HTTP 407 `Proxy-Authenticate` realm).
+    public var lastFailureDetail: String? { locked { latestFailureDetail } }
 
     /// Zero-based index of the hop that produced `lastFailure`, if known.
     public var lastFailedHop: Int? { locked { latestFailedHop } }
@@ -290,9 +294,10 @@ public final class ProxyRelay: @unchecked Sendable {
         locked { _ = sessions.removeValue(forKey: ObjectIdentifier(session)) }
     }
 
-    fileprivate func report(_ failure: Failure, hopIndex: Int?, target: String) {
+    fileprivate func report(_ failure: Failure, detail: String? = nil, hopIndex: Int?, target: String) {
         locked {
             latestFailure = failure
+            latestFailureDetail = detail
             latestFailedHop = hopIndex
         }
         failureHandler?(failure, target)
@@ -563,7 +568,8 @@ private final class Session {
                 return fail(.invalidResponse)
             }
             if code == 407 {
-                return fail(hop.hasCredentials ? .credentialsRejected : .credentialsRequired)
+                return fail(hop.hasCredentials ? .credentialsRejected : .credentialsRequired,
+                            upstreamDetail: Self.authRealm(from: head))
             }
             guard (200..<300).contains(code) else {
                 return fail(.refused("HTTP \(code)"))
@@ -613,7 +619,8 @@ private final class Session {
                 return fail(.invalidResponse)
             }
             if code == 407 {
-                return fail(hop.hasCredentials ? .credentialsRejected : .credentialsRequired)
+                return fail(hop.hasCredentials ? .credentialsRejected : .credentialsRequired,
+                            upstreamDetail: Self.authRealm(from: head))
             }
             switch request {
             case .connect where (200..<300).contains(code):
@@ -786,7 +793,7 @@ private final class Session {
         }
     }
 
-    private func fail(_ failure: ProxyRelay.Failure) {
+    private func fail(_ failure: ProxyRelay.Failure, upstreamDetail: String? = nil) {
         guard active else { return }
         timer?.cancel()
         // Once the browser has bytes from the upstream, an error status would corrupt them.
@@ -802,9 +809,28 @@ private final class Session {
             default: attributed = failure
             }
         }
-        relay.report(attributed, hopIndex: currentHopIndex, target: target)
-        let detail = prefix.isEmpty ? failure.message : "\(prefix)：\(failure.message)"
+        relay.report(attributed, detail: upstreamDetail, hopIndex: currentHopIndex, target: target)
+        let baseMessage = prefix.isEmpty ? failure.message : "\(prefix)：\(failure.message)"
+        let detail = upstreamDetail.map { "\(baseMessage)（\($0)）" } ?? baseMessage
         respond(attributed.status, detail)
+    }
+
+    /// Extracts a meaningful `realm="..."` hint from `Proxy-Authenticate` headers on HTTP 407,
+    /// ignoring generic placeholders like "Proxy" or "Restricted".
+    private static func authRealm(from head: String) -> String? {
+        for line in head.components(separatedBy: "\r\n").dropFirst() {
+            let lower = line.lowercased()
+            guard lower.hasPrefix("proxy-authenticate:") else { continue }
+            guard let realmRange = lower.range(of: "realm=\"") else { continue }
+            let start = line.index(line.startIndex, offsetBy: lower.distance(from: lower.startIndex, to: realmRange.upperBound))
+            guard let end = line[start...].firstIndex(of: "\"") else { continue }
+            let realm = line[start..<end].trimmingCharacters(in: .whitespacesAndNewlines)
+            let generic: Set<String> = ["", "proxy", "restricted", "squid", "authentication", "auth", "basic"]
+            if !generic.contains(realm.lowercased()), realm.count <= 160 {
+                return realm
+            }
+        }
+        return nil
     }
 
     private func respond(_ status: Int, _ message: String) {

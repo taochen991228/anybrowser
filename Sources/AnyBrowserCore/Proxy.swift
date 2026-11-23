@@ -169,6 +169,213 @@ public struct ProxyEndpoint: Equatable, Sendable {
         }
         return (username, password)
     }
+
+    /// Result of `smartParse`: the parsed endpoint plus whether the input explicitly specified a
+    /// protocol scheme (`http://`, `https://`, `socks5://`, `socks5h://`, or a labeled protocol).
+    public struct SmartParseResult: Equatable, Sendable {
+        public var endpoint: ProxyEndpoint
+        public var hadExplicitScheme: Bool
+
+        public init(endpoint: ProxyEndpoint, hadExplicitScheme: Bool) {
+            self.endpoint = endpoint
+            self.hadExplicitScheme = hadExplicitScheme
+        }
+    }
+
+    /// Forgiving parser for user-pasted proxy strings from provider dashboards and lists.
+    /// Recognizes `host:port`, `host:port:user:pass` (even when `pass` contains `:`),
+    /// `user:pass@host:port`, `scheme://...`, space/tab/comma/pipe-separated columns, and
+    /// multi-line key-value snippets (`IP / Host / Port / Username / Password`).
+    /// When the input has no explicit scheme, `defaultScheme` (`http`, `https`, or `socks5`) is used.
+    public static func smartParse(_ text: String, defaultScheme: String = "http",
+                                  allowingSOCKSCredentials: Bool = true) -> SmartParseResult? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.utf8.count <= 2048 else { return nil }
+        let fallbackScheme = ["http", "https", "socks5"].contains(defaultScheme.lowercased())
+            ? defaultScheme.lowercased() : "http"
+
+        // 1. Multi-line key-value blocks (e.g. copied from provider dashboards).
+        if let kv = parseKeyValueBlock(trimmed, fallbackScheme: fallbackScheme,
+                                       allowingSOCKSCredentials: allowingSOCKSCredentials) {
+            return kv
+        }
+
+        // Pick the first non-empty, non-comment line for single-line formats.
+        let lines = trimmed.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("#") }
+        guard let line = lines.first else { return nil }
+
+        // 2. Standard ProxyEndpoint.parse (handles URLs, host:port, host:port:user:pass, user:pass@host:port).
+        let explicitScheme = line.contains("://")
+        if var parsed = try? parse(line, allowingSOCKSCredentials: allowingSOCKSCredentials) {
+            if !explicitScheme {
+                parsed.scheme = fallbackScheme
+            }
+            return SmartParseResult(endpoint: parsed, hadExplicitScheme: explicitScheme)
+        }
+
+        // 3. `host:port:user:password` where the password itself contains colons.
+        if let colonSplit = parseColonQuad(line, fallbackScheme: fallbackScheme,
+                                           allowingSOCKSCredentials: allowingSOCKSCredentials) {
+            return colonSplit
+        }
+
+        // 4. Pipe / semicolon / tab / space / comma separated formats:
+        //    `host:port|user:pass`, `host:port user:pass`, `host port user pass`, `socks5 host port user pass`.
+        if let delimited = parseDelimitedLine(line, fallbackScheme: fallbackScheme,
+                                              allowingSOCKSCredentials: allowingSOCKSCredentials) {
+            return delimited
+        }
+
+        return nil
+    }
+
+    private static func normalizeScheme(_ raw: String) -> String? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "http": return "http"
+        case "https": return "https"
+        case "socks5", "socks5h", "socks": return "socks5"
+        default: return nil
+        }
+    }
+
+    private static func parseColonQuad(_ line: String, fallbackScheme: String,
+                                       allowingSOCKSCredentials: Bool) -> SmartParseResult? {
+        var scheme = fallbackScheme
+        var explicit = false
+        var body = Substring(line)
+        if let range = body.range(of: "://") {
+            guard let normalized = normalizeScheme(String(body[..<range.lowerBound])) else { return nil }
+            scheme = normalized
+            explicit = true
+            body = body[range.upperBound...]
+        }
+        let parts = body.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count >= 4, !parts[0].hasPrefix("["), !parts[0].contains("@"),
+              let port = Int(parts[1]), (1...65535).contains(port) else { return nil }
+        let user = String(parts[2])
+        let pass = parts[3...].joined(separator: ":")
+        guard let creds = try? literalCredentials(Substring(user), Substring(pass)),
+              let ep = try? endpoint(scheme: scheme, authority: Substring("\(parts[0]):\(port)"),
+                                     credentials: creds, allowingSOCKSCredentials: allowingSOCKSCredentials) else {
+            return nil
+        }
+        return SmartParseResult(endpoint: ep, hadExplicitScheme: explicit)
+    }
+
+    private static func parseDelimitedLine(_ line: String, fallbackScheme: String,
+                                           allowingSOCKSCredentials: Bool) -> SmartParseResult? {
+        // Handle `host:port|user:pass` or `host:port;user:pass` or `host:port user:pass`.
+        let pairSeparators = CharacterSet(charactersIn: "|; \t,")
+        let chunks = line.components(separatedBy: pairSeparators).filter { !$0.isEmpty }
+        if chunks.count == 2 {
+            // Either `host port` or `host:port user:pass`
+            if let port = Int(chunks[1]), (1...65535).contains(port) {
+                if let ep = try? endpoint(scheme: fallbackScheme, authority: Substring("\(chunks[0]):\(port)"),
+                                          credentials: nil, allowingSOCKSCredentials: allowingSOCKSCredentials) {
+                    return SmartParseResult(endpoint: ep, hadExplicitScheme: false)
+                }
+            }
+            let left = chunks[0].split(separator: ":", omittingEmptySubsequences: false)
+            let right = chunks[1].split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+            if left.count == 2, right.count == 2,
+               let port = Int(left[1]), (1...65535).contains(port),
+               let creds = try? literalCredentials(right[0], right[1]),
+               let ep = try? endpoint(scheme: fallbackScheme, authority: Substring("\(left[0]):\(port)"),
+                                      credentials: creds, allowingSOCKSCredentials: allowingSOCKSCredentials) {
+                return SmartParseResult(endpoint: ep, hadExplicitScheme: false)
+            }
+        }
+        if chunks.count == 3, let scheme = normalizeScheme(chunks[0]),
+           let port = Int(chunks[2]), (1...65535).contains(port),
+           let ep = try? endpoint(scheme: scheme, authority: Substring("\(chunks[1]):\(port)"),
+                                  credentials: nil, allowingSOCKSCredentials: allowingSOCKSCredentials) {
+            return SmartParseResult(endpoint: ep, hadExplicitScheme: true)
+        }
+        if chunks.count == 4, let port = Int(chunks[1]), (1...65535).contains(port),
+           let creds = try? literalCredentials(Substring(chunks[2]), Substring(chunks[3])),
+           let ep = try? endpoint(scheme: fallbackScheme, authority: Substring("\(chunks[0]):\(port)"),
+                                  credentials: creds, allowingSOCKSCredentials: allowingSOCKSCredentials) {
+            return SmartParseResult(endpoint: ep, hadExplicitScheme: false)
+        }
+        if chunks.count == 5, let scheme = normalizeScheme(chunks[0]),
+           let port = Int(chunks[2]), (1...65535).contains(port),
+           let creds = try? literalCredentials(Substring(chunks[3]), Substring(chunks[4])),
+           let ep = try? endpoint(scheme: scheme, authority: Substring("\(chunks[1]):\(port)"),
+                                  credentials: creds, allowingSOCKSCredentials: allowingSOCKSCredentials) {
+            return SmartParseResult(endpoint: ep, hadExplicitScheme: true)
+        }
+        return nil
+    }
+
+    private static func parseKeyValueBlock(_ text: String, fallbackScheme: String,
+                                           allowingSOCKSCredentials: Bool) -> SmartParseResult? {
+        let rawLines = text.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard rawLines.count >= 2 else { return nil }
+
+        var scheme: String?
+        var host: String?
+        var port: Int?
+        var username: String?
+        var password: String?
+
+        for line in rawLines {
+            // Split on first `:`, `：`, `=`, or `\t`
+            guard let sep = line.firstIndex(where: { $0 == ":" || $0 == "：" || $0 == "=" || $0 == "\t" }) else {
+                continue
+            }
+            let key = line[..<sep].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let value = line[line.index(after: sep)...].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty, !value.isEmpty else { continue }
+
+            if ["protocol", "scheme", "type", "代理类型", "协议", "代理协议"].contains(key) {
+                if value.lowercased().contains("socks5") || value.lowercased().contains("socks") {
+                    scheme = "socks5"
+                } else if value.lowercased().contains("https") {
+                    scheme = "https"
+                } else if value.lowercased().contains("http") {
+                    scheme = "http"
+                }
+            } else if ["host", "hostname", "ip", "server", "address", "proxy", "proxy address", "ip address",
+                       "主机", "地址", "服务器", "ip地址", "代理地址", "代理主机"].contains(key) {
+                if let parsed = try? parse(value, allowingSOCKSCredentials: allowingSOCKSCredentials) {
+                    host = parsed.host
+                    port = port ?? parsed.port
+                    username = username ?? parsed.username
+                    password = password ?? parsed.password
+                    if value.contains("://") { scheme = scheme ?? parsed.scheme }
+                } else {
+                    host = value
+                }
+            } else if ["port", "端口", "端口号"].contains(key), let p = Int(value), (1...65535).contains(p) {
+                port = p
+            } else if ["user", "username", "login", "account", "账号", "用户名", "账户"].contains(key) {
+                username = value
+            } else if ["pass", "password", "pwd", "secret", "密码"].contains(key) {
+                password = value
+            }
+        }
+
+        guard let host, let port else { return nil }
+        let chosenScheme = scheme ?? fallbackScheme
+        let creds: (String, String)?
+        if let username, !username.isEmpty {
+            guard let validated = try? literalCredentials(Substring(username), Substring(password ?? "")) else {
+                return nil
+            }
+            creds = validated
+        } else {
+            creds = nil
+        }
+        guard let ep = try? endpoint(scheme: chosenScheme, authority: Substring("\(host):\(port)"),
+                                     credentials: creds, allowingSOCKSCredentials: allowingSOCKSCredentials) else {
+            return nil
+        }
+        return SmartParseResult(endpoint: ep, hadExplicitScheme: scheme != nil)
+    }
 }
 
 /// One or more proxies traffic passes through in order: `hops.first` is dialed directly, each

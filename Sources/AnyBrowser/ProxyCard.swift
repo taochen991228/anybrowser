@@ -258,10 +258,23 @@ struct ProxyCard: View {
 
     @ViewBuilder private var routeEditor: some View {
         if !isChainedMode {
-            HStack(alignment: .bottom, spacing: 8) {
-                EditorInput("代理地址（最终出口）", placeholder: "留空使用系统网络设置；如 127.0.0.1:7890 或 socks5://用户:密码@主机:端口",
-                            value: $draft.profile.proxy, identifier: "profile-proxy")
-                libraryPicker(forExit: true)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Text("代理地址（最终出口）")
+                        .font(.system(size: 12, weight: .semibold))
+                    Text("留空使用系统网络；支持直接粘贴 IP:端口:账号:密码 自动拆分")
+                        .font(.system(size: 11))
+                        .foregroundColor(WorkbenchPalette.muted)
+                        .lineLimit(1)
+                }
+                ProxyNodeEditor(
+                    text: $draft.profile.proxy,
+                    allowHTTPS: true,
+                    hostPlaceholder: "主机 / IP（如 127.0.0.1 或粘贴完整代理）",
+                    portPlaceholder: "端口",
+                    identifierPrefix: "profile-proxy",
+                    libraryEntries: proxyLibrary?.entries ?? []
+                )
             }
         } else {
             VStack(alignment: .leading, spacing: 10) {
@@ -270,12 +283,13 @@ struct ProxyCard: View {
                         number: index + 1,
                         title: draft.profile.transitProxies.count > 1 ? "中转节点 \(index + 1)" : "中转节点",
                         caption: index == 0 ? "第 1 跳：本机直连此中转（如本地 Clash 127.0.0.1:7890）" : "由上一跳中转连接此节点",
-                        placeholder: index == 0 ? "例如 127.0.0.1:7890" : "http:// 或 socks5:// 中转代理地址",
+                        hostPlaceholder: index == 0 ? "例如 127.0.0.1（或粘贴 127.0.0.1:7890）" : "中转主机 / IP（支持粘贴自动拆分）",
+                        portPlaceholder: index == 0 ? "7890" : "端口",
                         isExit: false,
+                        allowHTTPS: index == 0,
                         text: transitBinding(at: index),
                         identifier: "profile-transit-\(index)",
-                        onRemove: { removeTransit(at: index) },
-                        onPickFromLibrary: { url in draft.profile.transitProxies[index] = url }
+                        onRemove: { removeTransit(at: index) }
                     )
                 }
 
@@ -283,13 +297,14 @@ struct ProxyCard: View {
                 hopRow(
                     number: draft.profile.transitProxies.count + 1,
                     title: "最终出口",
-                    caption: "目标网站看到此节点的出口 IP（支持 HTTP / SOCKS5 及账号密码）",
-                    placeholder: "例如 socks5://用户名:密码@落地IP:端口",
+                    caption: "目标网站看到此节点的出口 IP（支持粘贴 IP:端口:账号:密码 自动识别）",
+                    hostPlaceholder: "落地主机 / IP（支持粘贴完整代理）",
+                    portPlaceholder: "端口",
                     isExit: true,
+                    allowHTTPS: false,
                     text: $draft.profile.proxy,
                     identifier: "profile-proxy",
-                    onRemove: nil,
-                    onPickFromLibrary: { url in draft.profile.proxy = url }
+                    onRemove: nil
                 )
 
                 if draft.profile.transitProxies.count < 4 {
@@ -305,10 +320,12 @@ struct ProxyCard: View {
         }
     }
 
-    private func hopRow(number: Int, title: String, caption: String, placeholder: String,
-                        isExit: Bool, text: Binding<String>, identifier: String,
-                        onRemove: (() -> Void)?, onPickFromLibrary: @escaping (String) -> Void) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+    private func hopRow(number: Int, title: String, caption: String,
+                        hostPlaceholder: String, portPlaceholder: String,
+                        isExit: Bool, allowHTTPS: Bool,
+                        text: Binding<String>, identifier: String,
+                        onRemove: (() -> Void)?) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Text("\(number)")
                     .font(.system(size: 11, weight: .bold, design: .monospaced))
@@ -333,16 +350,14 @@ struct ProxyCard: View {
                     .accessibilityLabel("移除\(title)")
                 }
             }
-            HStack(spacing: 8) {
-                TextField(title, text: text, prompt: Text(placeholder).foregroundColor(WorkbenchPalette.muted))
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 13))
-                    .padding(.horizontal, 10)
-                    .frame(height: 34)
-                    .fieldSurface()
-                    .accessibilityIdentifier(identifier)
-                hopLibraryMenu(onPick: onPickFromLibrary)
-            }
+            ProxyNodeEditor(
+                text: text,
+                allowHTTPS: allowHTTPS,
+                hostPlaceholder: hostPlaceholder,
+                portPlaceholder: portPlaceholder,
+                identifierPrefix: identifier,
+                libraryEntries: proxyLibrary?.entries ?? []
+            )
         }
         .padding(12)
         .background(isExit ? WorkbenchPalette.green.opacity(0.05) : WorkbenchPalette.field.opacity(0.65),
@@ -365,7 +380,7 @@ struct ProxyCard: View {
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundColor(WorkbenchPalette.muted)
                     let isLast = index == chain.hops.count - 1
-                    routeChip("\(index + 1). \(hop.server)", emphasized: isLast)
+                    routeChip("\(index + 1). \(hop.server)", emphasized: isLast, hasCredentials: hop.hasCredentials)
                 }
                 Image(systemName: "arrow.right")
                     .font(.system(size: 10, weight: .semibold))
@@ -383,18 +398,24 @@ struct ProxyCard: View {
         .accessibilityIdentifier("proxy-route-preview")
     }
 
-    private func routeChip(_ text: String, emphasized: Bool) -> some View {
-        Text(verbatim: text)
-            .font(.system(size: 11, weight: emphasized ? .semibold : .regular, design: .monospaced))
-            .foregroundColor(emphasized ? WorkbenchPalette.green : WorkbenchPalette.ink)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(emphasized ? WorkbenchPalette.green.opacity(0.12) : WorkbenchPalette.panel,
-                        in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .strokeBorder(emphasized ? WorkbenchPalette.green.opacity(0.3) : WorkbenchPalette.rule, lineWidth: 1)
+    private func routeChip(_ text: String, emphasized: Bool, hasCredentials: Bool = false) -> some View {
+        HStack(spacing: 4) {
+            Text(verbatim: text)
+            if hasCredentials {
+                Image(systemName: "key.fill")
+                    .font(.system(size: 9))
             }
+        }
+        .font(.system(size: 11, weight: emphasized ? .semibold : .regular, design: .monospaced))
+        .foregroundColor(emphasized ? WorkbenchPalette.green : WorkbenchPalette.ink)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(emphasized ? WorkbenchPalette.green.opacity(0.12) : WorkbenchPalette.panel,
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(emphasized ? WorkbenchPalette.green.opacity(0.3) : WorkbenchPalette.rule, lineWidth: 1)
+        }
     }
 
     // MARK: Strict Static-IP Guard Section
@@ -571,51 +592,6 @@ struct ProxyCard: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("proxy-shared-exit")
         }
-    }
-
-    @ViewBuilder private func libraryPicker(forExit: Bool) -> some View {
-        let entries = proxyLibrary?.entries ?? []
-        Menu {
-            ForEach(entries) { entry in
-                Button(Self.title(entry)) {
-                    if forExit { draft.profile.proxy = entry.url }
-                }
-            }
-        } label: {
-            Label("代理库", systemImage: "list.bullet.rectangle")
-        }
-        .menuStyle(.borderlessButton)
-        .fixedSize()
-        .frame(height: 34)
-        .disabled(entries.isEmpty)
-        .help(entries.isEmpty ? "代理库是空的" : "从代理库选择")
-        .accessibilityIdentifier("proxy-from-library")
-    }
-
-    @ViewBuilder private func hopLibraryMenu(onPick: @escaping (String) -> Void) -> some View {
-        let entries = proxyLibrary?.entries ?? []
-        if !entries.isEmpty {
-            Menu {
-                ForEach(entries) { entry in
-                    Button(Self.title(entry)) { onPick(entry.url) }
-                }
-            } label: {
-                Image(systemName: "list.bullet.rectangle")
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-            .frame(height: 34)
-            .help("从代理库选择节点")
-        }
-    }
-
-    private static func title(_ entry: ProxyEntry) -> String {
-        let server = entry.endpoint.map { "\($0.host):\($0.port)" } ?? ""
-        var title = entry.label.isEmpty ? server : "\(entry.label)（\(server)）"
-        if let exit = entry.lastExit {
-            title += " · " + ([exit.countryCode, exit.ip].filter { !$0.isEmpty }.joined(separator: " "))
-        }
-        return title
     }
 
     private static func when(_ date: Date) -> String {
