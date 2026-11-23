@@ -1,11 +1,16 @@
 import AnyBrowserCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// The Profile's network & proxy card: summary status, single/chained route builder (in real
 /// traffic order), visual route preview, strict static-IP fail-closed guard, and exit lookup.
 struct ProxyCard: View {
     @Binding var draft: ProfileDraft
     @ObservedObject var workbench: Workbench
+    @ObservedObject private var templateStore = TransitTemplateStore.shared
+    @State private var showingTemplatesSheet = false
+    @State private var templateSeedURL = ""
+    @State private var dropTargetedHop: Int?
 
     private var center: ProxyCenter { workbench.proxyCenter }
     private var check: ProxyCenter.Check? { center.check(for: draft.profile.id, proxy: draft.profile.proxySpec) }
@@ -59,6 +64,9 @@ struct ProxyCard: View {
             )
         }
         .onChange(of: draft.profile.proxySpec) { center.proxyChanged(draft.profile.id, to: $0) }
+        .sheet(isPresented: $showingTemplatesSheet) {
+            TransitTemplatesSheet(store: templateStore, initialURL: templateSeedURL)
+        }
     }
 
     // MARK: Header & Mode Switch
@@ -84,7 +92,7 @@ struct ProxyCard: View {
         } set: { chained in
             if chained {
                 if draft.profile.transitProxies.isEmpty {
-                    draft.profile.transitProxies = [""]
+                    draft.profile.transitProxies = [templateStore.defaultHopURL]
                 }
             } else {
                 draft.profile.transitProxies = []
@@ -278,15 +286,18 @@ struct ProxyCard: View {
             }
         } else {
             VStack(alignment: .leading, spacing: 10) {
+                transitTemplateBar
+
                 ForEach(draft.profile.transitProxies.indices, id: \.self) { index in
                     hopRow(
                         number: index + 1,
                         title: draft.profile.transitProxies.count > 1 ? "中转节点 \(index + 1)" : "中转节点",
-                        caption: index == 0 ? "第 1 跳：本机直连此中转（如本地 Clash 127.0.0.1:7890）" : "由上一跳中转连接此节点",
+                        caption: index == 0 ? "第 1 跳：本机直连此中转（可点选或拖入上方模板）" : "由上一跳中转连接此节点",
                         hostPlaceholder: index == 0 ? "例如 127.0.0.1（或粘贴 127.0.0.1:7890）" : "中转主机 / IP（支持粘贴自动拆分）",
                         portPlaceholder: index == 0 ? "7890" : "端口",
                         isExit: false,
                         allowHTTPS: index == 0,
+                        transitIndex: index,
                         text: transitBinding(at: index),
                         identifier: "profile-transit-\(index)",
                         onRemove: { removeTransit(at: index) }
@@ -302,6 +313,7 @@ struct ProxyCard: View {
                     portPlaceholder: "端口",
                     isExit: true,
                     allowHTTPS: false,
+                    transitIndex: nil,
                     text: $draft.profile.proxy,
                     identifier: "profile-proxy",
                     onRemove: nil
@@ -320,12 +332,113 @@ struct ProxyCard: View {
         }
     }
 
+    /// Quick-pick & draggable transit template bar: click to fill Hop 1 (or first empty hop),
+    /// drag onto any specific transit hop, or right-click to pin as default Hop 1.
+    private var transitTemplateBar: some View {
+        HStack(spacing: 8) {
+            Label("中转模板", systemImage: "bookmark.fill")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(WorkbenchPalette.muted)
+                .fixedSize()
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(templateStore.templates) { template in
+                        let starred = templateStore.isDefault(template)
+                        let activeInFirst = draft.profile.transitProxies.first.flatMap {
+                            try? ProxyEndpoint.parse($0)?.url
+                        } == template.url
+                        Button {
+                            applyTemplateToBestHop(template)
+                        } label: {
+                            HStack(spacing: 4) {
+                                if starred {
+                                    Image(systemName: "star.fill")
+                                        .font(.system(size: 9))
+                                        .foregroundColor(WorkbenchPalette.amber)
+                                }
+                                Text(template.displayBadge)
+                                    .font(.system(size: 11, weight: activeInFirst ? .semibold : .regular, design: .monospaced))
+                            }
+                            .foregroundColor(activeInFirst ? WorkbenchPalette.green : WorkbenchPalette.ink)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(activeInFirst ? WorkbenchPalette.green.opacity(0.12) : WorkbenchPalette.panel,
+                                        in: Capsule())
+                            .overlay {
+                                Capsule().strokeBorder(
+                                    activeInFirst ? WorkbenchPalette.green.opacity(0.35) : WorkbenchPalette.rule,
+                                    lineWidth: 1
+                                )
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .help("点击填入中转节点，或直接拖入任意中转框；右键可设为默认第 1 跳")
+                        .onDrag {
+                            NSItemProvider(object: template.url as NSString)
+                        }
+                        .contextMenu {
+                            Button("填入第 1 跳中转") {
+                                applyTemplate(template, toHop: 0)
+                            }
+                            Button(starred ? "取消默认第 1 跳" : "固定为默认第 1 跳") {
+                                templateStore.toggleDefault(template)
+                            }
+                            Divider()
+                            Button("删除模板", role: .destructive) {
+                                templateStore.remove(template.id)
+                            }
+                        }
+                    }
+                }
+            }
+
+            Button {
+                templateSeedURL = draft.profile.transitProxies.first(where: {
+                    !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                }) ?? ""
+                showingTemplatesSheet = true
+            } label: {
+                Label("管理", systemImage: "slider.horizontal.3")
+                    .font(.system(size: 11, weight: .semibold))
+            }
+            .buttonStyle(WorkbenchButtonStyle(.quiet))
+            .help("新增、编辑或固定默认中转模板")
+            .accessibilityIdentifier("transit-templates-manage")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(WorkbenchPalette.field.opacity(0.65), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(WorkbenchPalette.rule, lineWidth: 1)
+        }
+    }
+
+    private func applyTemplateToBestHop(_ template: TransitTemplate) {
+        if let emptyIndex = draft.profile.transitProxies.firstIndex(where: {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }) {
+            draft.profile.transitProxies[emptyIndex] = template.url
+        } else if !draft.profile.transitProxies.isEmpty {
+            draft.profile.transitProxies[0] = template.url
+        } else {
+            draft.profile.transitProxies = [template.url]
+        }
+    }
+
+    private func applyTemplate(_ template: TransitTemplate, toHop index: Int) {
+        guard draft.profile.transitProxies.indices.contains(index) else { return }
+        draft.profile.transitProxies[index] = template.url
+    }
+
     private func hopRow(number: Int, title: String, caption: String,
                         hostPlaceholder: String, portPlaceholder: String,
-                        isExit: Bool, allowHTTPS: Bool,
+                        isExit: Bool, allowHTTPS: Bool, transitIndex: Int?,
                         text: Binding<String>, identifier: String,
                         onRemove: (() -> Void)?) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let isDropTarget = transitIndex != nil && dropTargetedHop == transitIndex
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Text("\(number)")
                     .font(.system(size: 11, weight: .bold, design: .monospaced))
@@ -339,6 +452,40 @@ struct ProxyCard: View {
                     .foregroundColor(WorkbenchPalette.muted)
                     .lineLimit(1)
                 Spacer(minLength: 4)
+                if let transitIndex {
+                    Menu {
+                        ForEach(templateStore.templates) { template in
+                            Button {
+                                applyTemplate(template, toHop: transitIndex)
+                            } label: {
+                                if templateStore.isDefault(template) {
+                                    Label(template.displayBadge, systemImage: "star.fill")
+                                } else {
+                                    Text(template.displayBadge)
+                                }
+                            }
+                        }
+                        if !text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Divider()
+                            Button("将当前节点存为模板…") {
+                                templateSeedURL = text.wrappedValue
+                                showingTemplatesSheet = true
+                            }
+                        }
+                        Divider()
+                        Button("管理中转模板…") {
+                            templateSeedURL = ""
+                            showingTemplatesSheet = true
+                        }
+                    } label: {
+                        Label("模板", systemImage: "bookmark")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(WorkbenchPalette.muted)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .help("从模板库选择或保存此中转节点")
+                }
                 if let onRemove {
                     Button(action: onRemove) {
                         Image(systemName: "xmark")
@@ -364,7 +511,34 @@ struct ProxyCard: View {
                     in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(isExit ? WorkbenchPalette.green.opacity(0.32) : WorkbenchPalette.rule, lineWidth: 1)
+                .strokeBorder(
+                    isDropTarget ? Color.accentColor
+                        : (isExit ? WorkbenchPalette.green.opacity(0.32) : WorkbenchPalette.rule),
+                    lineWidth: isDropTarget ? 2 : 1
+                )
+        }
+        .onDrop(of: [UTType.plainText], isTargeted: Binding(
+            get: { isDropTarget },
+            set: { targeted in
+                guard let transitIndex else { return }
+                if targeted {
+                    dropTargetedHop = transitIndex
+                } else if dropTargetedHop == transitIndex {
+                    dropTargetedHop = nil
+                }
+            }
+        )) { providers in
+            guard let transitIndex, let provider = providers.first else { return false }
+            provider.loadObject(ofClass: NSString.self) { object, _ in
+                guard let dropped = object as? String,
+                      let parsed = ProxyEndpoint.smartParse(dropped) else { return }
+                DispatchQueue.main.async {
+                    if draft.profile.transitProxies.indices.contains(transitIndex) {
+                        draft.profile.transitProxies[transitIndex] = parsed.endpoint.url
+                    }
+                }
+            }
+            return true
         }
     }
 
