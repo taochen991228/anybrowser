@@ -53,6 +53,34 @@ public struct SelfCheckObservation: Codable, Equatable, Sendable {
         public var devicePixelRatio: Double
     }
 
+    /// Additional runtime signals aligned with Sift `s.js` v122 (used by claude.ai / platform.claude.com).
+    public struct SiftSignals: Codable, Equatable, Sendable {
+        public var webdriver: Bool
+        public var outerWidth: Int
+        public var outerHeight: Int
+        public var notificationPermission: String
+        public var pluginsCount: Int
+        public var mimeTypesCount: Int
+        public var pdfViewerEnabled: Bool
+        public var vendor: String
+        public var productSub: String
+        public var maxTouchPoints: Int
+        public var touchEventSupported: Bool
+        /// Float NaN sign byte: 127 = ARM, 255 = x86 (Sift `fa`).
+        public var cpuArchByte: Int
+        /// OfflineAudioContext triangle-wave sum (Sift `fad`).
+        public var audioFingerprint: Double?
+        public var audioStable: Bool?
+        /// Whether `div.adsbox` decoy is hidden by an ad-blocker (Sift `ab`).
+        public var adBlockDetected: Bool
+        public var cookieEnabled: Bool
+        public var localStorageEnabled: Bool
+        public var sessionStorageEnabled: Bool
+        public var indexedDBEnabled: Bool
+        public var colorGamut: String?
+        public var hdrSupported: Bool?
+    }
+
     public var main: Realm
     public var worker: Realm?
     public var frame: Frame?
@@ -70,6 +98,8 @@ public struct SelfCheckObservation: Codable, Equatable, Sendable {
     /// zones the configuration or the exit service spells the current way: Asia/Kolkata reads as
     /// Asia/Calcutta, Europe/Kyiv as Europe/Kiev.
     public var timeZoneNames: [String: String]?
+    /// Sift `s.js` v122 risk audit signals (optional for backwards-compatible decoding).
+    public var sift: SiftSignals?
 }
 
 /// The probe results compared item by item with the Profile's saved configuration.
@@ -80,6 +110,13 @@ public struct SelfCheckReport: Codable, Equatable, Sendable {
         case info
     }
 
+    public enum Group: String, Codable, Sendable {
+        /// Standard configuration-vs-runtime checks.
+        case config
+        /// Sift `s.js` v122 anti-fraud & risk-surface audit.
+        case sift
+    }
+
     public struct Item: Codable, Equatable, Sendable {
         public var id: String
         public var title: String
@@ -88,15 +125,32 @@ public struct SelfCheckReport: Codable, Equatable, Sendable {
         public var status: Status
         /// What the user can do about a failure, when AnyBrowser knows.
         public var note: String?
+        public var group: Group
 
         public init(id: String, title: String, expected: String?, observed: String, status: Status,
-                    note: String? = nil) {
+                    note: String? = nil, group: Group = .config) {
             self.id = id
             self.title = title
             self.expected = expected
             self.observed = observed
             self.status = status
             self.note = note
+            self.group = group
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case id, title, expected, observed, status, note, group
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            id = try c.decode(String.self, forKey: .id)
+            title = try c.decode(String.self, forKey: .title)
+            expected = try c.decodeIfPresent(String.self, forKey: .expected)
+            observed = try c.decode(String.self, forKey: .observed)
+            status = try c.decode(Status.self, forKey: .status)
+            note = try c.decodeIfPresent(String.self, forKey: .note)
+            group = try c.decodeIfPresent(Group.self, forKey: .group) ?? .config
         }
     }
 
@@ -121,7 +175,9 @@ public struct SelfCheckReport: Codable, Equatable, Sendable {
 /// address, reads what the page sees, closes the tab and compares the values with the Profile.
 /// Nothing is sent to an outside service.
 public enum SelfCheck {
-    public static func run(endpoint: URL, profile: BrowserProfile, exit: ProxyExit?) async throws -> SelfCheckReport {
+    public static func run(endpoint: URL, profile: BrowserProfile, exit: ProxyExit?,
+                           sharedExitProfiles: [String] = [],
+                           fixedLanguage: String? = PreferredLanguagePreference.activeLanguage) async throws -> SelfCheckReport {
         let zones = [timeZone(of: profile.fingerprint), exit?.timeZone ?? ""]
         let value = try await evaluate(probeScript(language: profile.fingerprint.primaryLanguage, timeZones: zones),
                                        endpoint: endpoint)
@@ -130,7 +186,8 @@ public enum SelfCheck {
         }
         let observation = try JSONDecoder().decode(SelfCheckObservation.self,
                                                    from: JSONSerialization.data(withJSONObject: value))
-        return report(for: profile, exit: exit, observation: observation)
+        return report(for: profile, exit: exit, observation: observation,
+                      sharedExitProfiles: sharedExitProfiles, fixedLanguage: fixedLanguage)
     }
 
     /// Evaluates `expression` (awaiting a promise) in a background tab on the loopback probe page
@@ -182,16 +239,18 @@ public enum SelfCheck {
     /// `hostLanguages` are this Mac's preferred languages, which a browser that lost
     /// `-AppleLanguages` falls back to.
     static func report(for profile: BrowserProfile, exit: ProxyExit?, observation: SelfCheckObservation,
-                       checkedAt: Date = Date(), hostLanguages: [String] = Locale.preferredLanguages) -> SelfCheckReport {
+                       checkedAt: Date = Date(), hostLanguages: [String] = Locale.preferredLanguages,
+                       sharedExitProfiles: [String] = [],
+                       fixedLanguage: String? = nil) -> SelfCheckReport {
         let fingerprint = profile.fingerprint
         let seen = observation.main
         let hints = observation.clientHints
         let hardware = EngineHardwareTable.bundled
         var items: [SelfCheckReport.Item] = []
         func add(_ id: String, _ title: String, expected: String?, observed: String, _ status: SelfCheckReport.Status,
-                 note: String? = nil) {
+                 note: String? = nil, group: SelfCheckReport.Group = .config) {
             items.append(.init(id: id, title: title, expected: expected, observed: observed, status: status,
-                               note: status == .pass ? nil : note))
+                               note: status == .pass ? nil : note, group: group))
         }
         func judge(_ ok: Bool) -> SelfCheckReport.Status { ok ? .pass : .fail }
 
@@ -341,8 +400,15 @@ public enum SelfCheck {
         if let exit, !exit.languages.isEmpty {
             let spoken = Set(exit.languages.compactMap { $0.split(separator: "-").first?.lowercased() })
             let primary = seen.language.split(separator: "-").first?.lowercased() ?? ""
-            add("exit-language", "语言与出口", expected: exit.languages.prefix(3).joined(separator: ", "),
-                observed: seen.language, judge(spoken.contains(primary)))
+            let fixedPrimary = fixedLanguage?.split(whereSeparator: { $0 == "-" || $0 == "_" }).first?.lowercased()
+            if let fixedLanguage, let fixedPrimary, primary == fixedPrimary {
+                add("exit-language", "语言与出口",
+                    expected: "\(fixedLanguage)（已固定浏览器语言）",
+                    observed: seen.language, .pass)
+            } else {
+                add("exit-language", "语言与出口", expected: exit.languages.prefix(3).joined(separator: ", "),
+                    observed: seen.language, judge(spoken.contains(primary)))
+            }
         }
 
         let screen = observation.screen
@@ -364,6 +430,149 @@ public enum SelfCheck {
             judge(plausible && (reference == nil || measured.allSatisfy { $0 == reference })))
         add("canvas-stable", "Canvas 两次读取", expected: "一致", observed: observation.canvasStable ? "一致" : "不一致",
             judge(observation.canvasStable))
+
+        // MARK: Sift (s.js v122) Risk Audit
+
+        if let sift = observation.sift {
+            // 1. wd — navigator.webdriver
+            add("sift-webdriver", "Sift wd · 自动化标记",
+                expected: "false",
+                observed: sift.webdriver ? "true" : "false",
+                judge(!sift.webdriver),
+                note: "navigator.webdriver 为 true，Sift 会直接标记为自动化/爬虫环境。",
+                group: .sift)
+
+            // 2. np / nm / fpdf / npe / ow·oh — headless & plugin signals
+            let hasPlugins = sift.pluginsCount > 0 && sift.pdfViewerEnabled
+            let notifBad = sift.notificationPermission == "denied"
+            let headlessOK = hasPlugins && !notifBad
+            let windowNote = (sift.outerWidth == 0 || sift.outerHeight == 0)
+                ? "（后台自检标签 outerWidth/Height 为 0 属正常）" : ""
+            add("sift-headless", "Sift np/fpdf/npe · 无头与插件特征",
+                expected: "插件 > 0 · PDF 可用 · 通知权限非 denied",
+                observed: "plugins \(sift.pluginsCount) · mimeTypes \(sift.mimeTypesCount) · pdfViewer \(sift.pdfViewerEnabled) · 通知 \(sift.notificationPermission) · 窗口 \(sift.outerWidth)×\(sift.outerHeight)\(windowNote)",
+                judge(headlessOK),
+                note: !hasPlugins ? "插件数为 0 或 PDF 查看器不可用，容易触发 Sift 无头浏览器特征。"
+                    : "Notification.permission 为 denied，旧版无头特征会拉高风控分。",
+                group: .sift)
+
+            // 3. tl / tr — language & resolution tamper checks
+            let tlOK = seen.languages.first.map { $0.lowercased() == seen.language.lowercased() } ?? true
+            let trOK = screen.availWidth <= screen.width && screen.availHeight <= screen.height
+                && screen.width > 0 && screen.height > 0
+            add("sift-tamper-tl-tr", "Sift tl / tr · 语言与屏幕篡改检测",
+                expected: "tl=false · tr=false",
+                observed: "tl=\(!tlOK) · tr=\(!trOK)",
+                judge(tlOK && trOK),
+                note: !tlOK ? "navigator.language 与 navigator.languages[0] 不一致，会触发 Sift tl 语言篡改标志。"
+                    : "屏幕可用区域大于屏幕总尺寸，会触发 Sift tr 屏幕篡改标志。",
+                group: .sift)
+
+            // 4. ts / tb — OS & browser self-consistency (Sift drops fields on mismatch!)
+            var tamperReasons: [String] = []
+            if sift.vendor != "Google Inc." {
+                tamperReasons.append("vendor=\(sift.vendor.isEmpty ? "空" : sift.vendor)")
+            }
+            if sift.productSub != "20030107" {
+                tamperReasons.append("productSub=\(sift.productSub.isEmpty ? "空" : sift.productSub)")
+            }
+            if platform == .macOS, !seen.platform.hasPrefix("Mac") {
+                tamperReasons.append("UA 为 macOS 但 platform=\(seen.platform)")
+            } else if platform == .windows, !seen.platform.hasPrefix("Win") {
+                tamperReasons.append("UA 为 Windows 但 platform=\(seen.platform)")
+            } else if platform == .linux, !seen.platform.contains("Linux") {
+                tamperReasons.append("UA 为 Linux 但 platform=\(seen.platform)")
+            }
+            if sift.maxTouchPoints > 0 || sift.touchEventSupported {
+                tamperReasons.append("桌面身份却暴露触屏能力（maxTouchPoints=\(sift.maxTouchPoints)）")
+            }
+            add("sift-tamper-ts-tb", "Sift ts / tb · 系统与浏览器自洽",
+                expected: "UA / platform / vendor / 触屏能力完全自洽",
+                observed: tamperReasons.isEmpty
+                    ? "自洽（vendor=\(sift.vendor) · touchPoints=\(sift.maxTouchPoints)）"
+                    : tamperReasons.joined(separator: "；"),
+                judge(tamperReasons.isEmpty),
+                note: "Sift 的 ts/tb 检测到矛盾时字段会直接从请求里消失，服务端可将该缺失视为伪装信号。",
+                group: .sift)
+
+            // 5. fa — CPU architecture NaN sign byte (127 = ARM, 255 = x86)
+            let archName = sift.cpuArchByte == 127 ? "ARM (127)"
+                : sift.cpuArchByte == 255 ? "x86 (255)" : "未知 (\(sift.cpuArchByte))"
+            let armMismatch = (platform == .windows || platform == .linux) && sift.cpuArchByte == 127
+            add("sift-arch", "Sift fa · CPU 架构位与平台",
+                expected: platform == .macOS ? "ARM (127) 或 x86 (255)" : "x86 (255)",
+                observed: "\(archName) · 身份 \(platform.title)",
+                armMismatch ? .fail : .pass,
+                note: "当前在 Apple Silicon (ARM) 上冒充 \(platform.title) x86_64，Sift 的 fa 信号（浮点 NaN 符号位）会直接暴露 ARM 架构；建议身份模板改用 macOS。",
+                group: .sift)
+
+            // 6. fad — OfflineAudioContext fingerprint
+            let audioSpoofed = fingerprint.adjustments.contains(.audio)
+            if let value = sift.audioFingerprint {
+                let stable = sift.audioStable ?? true
+                let formatted = String(format: "%.6f", value)
+                add("sift-audio", "Sift fad · 离线音频指纹",
+                    expected: audioSpoofed ? "两次渲染一致（已开启音频改写）" : "两次渲染一致（未开启音频改写，同机各 Profile 相同）",
+                    observed: "\(formatted) · \(stable ? "稳定" : "不稳定")",
+                    !stable ? .fail : (audioSpoofed ? .pass : .info),
+                    note: !stable ? "同一会话内音频指纹不稳定，容易被识别为异常注入。"
+                        : "未开启「音频」指纹改写，同一台 Mac 上不同 Profile 的 fad 会完全一致，建议在「指纹改写项」中勾选「音频」。",
+                    group: .sift)
+            } else {
+                add("sift-audio", "Sift fad · 离线音频指纹",
+                    expected: "可正常渲染",
+                    observed: "未读到（OfflineAudioContext 超时或不可用）",
+                    .info,
+                    note: "Sift 会用 OfflineAudioContext 计算 fad；若被扩展屏蔽可能导致字段缺失。",
+                    group: .sift)
+            }
+
+            // 7. ab + storage capabilities (ce / ss / ls / in)
+            let storageOK = sift.cookieEnabled && sift.localStorageEnabled
+                && sift.sessionStorageEnabled && sift.indexedDBEnabled
+            let gamut = sift.colorGamut ?? "unknown"
+            let hdr = sift.hdrSupported == true ? "HDR" : "SDR"
+            add("sift-adblock-storage", "Sift ab / 存储 · 广告诱饵与存储能力",
+                expected: "ab=false · Cookie/LS/SS/IDB 均可用",
+                observed: "ab=\(sift.adBlockDetected) · cookie=\(sift.cookieEnabled) · LS/SS/IDB=\(sift.localStorageEnabled)/\(sift.sessionStorageEnabled)/\(sift.indexedDBEnabled) · \(gamut)/\(hdr)",
+                !storageOK ? .fail : (sift.adBlockDetected ? .info : .pass),
+                note: !storageOK ? "部分存储能力不可用，可能导致 __ssid 无法持久或触发异常特征。"
+                    : "检测到 div.adsbox 被隐藏（ab=true）：已安装广告拦截插件；注意不要拦截 s-cdn.anthropic.com。",
+                group: .sift)
+
+            // 8. Network & cross-profile graph isolation (IP / Guard / Shared exit)
+            let hasProxy = !profile.proxy.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let guardOn = hasProxy && profile.proxyGuard.enabled
+            let pinnedIP = profile.proxyGuard.pinnedIP.trimmingCharacters(in: .whitespacesAndNewlines)
+            let privateBlocked = guardOn && profile.proxyGuard.blockPrivateNetworks
+            let sharedNames = sharedExitProfiles
+            var netRisks: [String] = []
+            if !hasProxy {
+                netRisks.append("未配置代理（直连本机网络）")
+            } else {
+                if !guardOn { netRisks.append("静态 IP 熔断保护未开启") }
+                else if pinnedIP.isEmpty { netRisks.append("尚未绑定静态出口 IP") }
+                if !privateBlocked { netRisks.append("未开启本机/局域网私网拦截") }
+            }
+            if !sharedNames.isEmpty {
+                netRisks.append("与 \(sharedNames.prefix(3).joined(separator: "、")) 共用同一出口 IP")
+            }
+            let netObserved: String
+            if netRisks.isEmpty {
+                netObserved = "已锁定静态 IP \(pinnedIP) · 私网拦截开启 · 独享出口"
+            } else {
+                netObserved = netRisks.joined(separator: "；")
+            }
+            let netStatus: SelfCheckReport.Status = !sharedNames.isEmpty ? .fail : (netRisks.isEmpty ? .pass : .info)
+            add("sift-network-guard", "Sift 图谱防关联 · 出口隔离与熔断",
+                expected: "独享非大陆静态 IP · 开启熔断与私网拦截",
+                observed: netObserved,
+                netStatus,
+                note: !sharedNames.isEmpty
+                    ? "Sift 服务端会直接按出口 IP 将多个 Profile 关联到同一图谱；请为每个高价值账号分配独立出口 IP。"
+                    : "建议开启「严格锁定静态 IP + 禁止中国大陆出口」及私网拦截，防止出口漂移导致跨区关联。",
+                group: .sift)
+        }
 
         return SelfCheckReport(profileID: profile.id, checkedAt: checkedAt, items: items, observation: observation)
     }
@@ -546,6 +755,93 @@ public enum SelfCheck {
         } catch (e) {}
       }
 
+      const sampleAudio = () => settle((done) => {
+        try {
+          const Ctx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+          if (!Ctx) return done(null);
+          const ctx = new Ctx(1, 5000, 44100);
+          const osc = ctx.createOscillator();
+          osc.type = 'triangle';
+          osc.frequency.value = 10000;
+          const comp = ctx.createDynamicsCompressor();
+          comp.threshold.value = -50;
+          comp.knee.value = 40;
+          comp.ratio.value = 12;
+          comp.attack.value = 0;
+          comp.release.value = 0.25;
+          osc.connect(comp);
+          comp.connect(ctx.destination);
+          osc.start(0);
+          ctx.oncomplete = (ev) => {
+            try {
+              const ch = ev.renderedBuffer.getChannelData(0);
+              let sum = 0;
+              for (let i = 4500; i < 5000; i++) sum += Math.abs(ch[i]);
+              done(sum);
+            } catch (e) { done(null); }
+          };
+          ctx.startRendering();
+        } catch (e) { done(null); }
+      }, 1500);
+
+      const audio1 = await sampleAudio();
+      const audio2 = audio1 !== null ? await sampleAudio() : null;
+
+      let adBlockDetected = false;
+      try {
+        const decoy = document.createElement('div');
+        decoy.className = 'adsbox';
+        decoy.innerHTML = '&nbsp;';
+        decoy.style.position = 'absolute';
+        decoy.style.left = '-9999px';
+        document.body.appendChild(decoy);
+        adBlockDetected = decoy.offsetHeight === 0 || getComputedStyle(decoy).display === 'none';
+        decoy.remove();
+      } catch (e) {}
+
+      let cpuArchByte = 0;
+      try {
+        const f = new Float32Array(1);
+        const u = new Uint8Array(f.buffer);
+        f[0] = Infinity;
+        f[0] = f[0] - f[0];
+        cpuArchByte = u[3];
+      } catch (e) {}
+
+      const canStore = (fn) => { try { return Boolean(fn()); } catch (e) { return false; } };
+      let colorGamut = null;
+      try {
+        for (const g of ['rec2020', 'p3', 'srgb']) {
+          if (matchMedia(`(color-gamut: ${g})`).matches) { colorGamut = g; break; }
+        }
+      } catch (e) {}
+      let hdrSupported = null;
+      try { hdrSupported = matchMedia('(dynamic-range: high)').matches; } catch (e) {}
+
+      const sift = {
+        webdriver: Boolean(navigator.webdriver),
+        outerWidth: window.outerWidth || 0,
+        outerHeight: window.outerHeight || 0,
+        notificationPermission: (typeof Notification !== 'undefined' && Notification.permission) || 'unknown',
+        pluginsCount: navigator.plugins ? navigator.plugins.length : 0,
+        mimeTypesCount: navigator.mimeTypes ? navigator.mimeTypes.length : 0,
+        pdfViewerEnabled: Boolean(navigator.pdfViewerEnabled),
+        vendor: navigator.vendor || '',
+        productSub: navigator.productSub || '',
+        maxTouchPoints: navigator.maxTouchPoints || 0,
+        touchEventSupported: (() => { try { document.createEvent('TouchEvent'); return true; } catch (e) { return false; } })(),
+        cpuArchByte,
+        audioFingerprint: audio1,
+        audioStable: audio1 !== null && audio2 !== null ? audio1 === audio2 : null,
+        adBlockDetected,
+        cookieEnabled: Boolean(navigator.cookieEnabled),
+        localStorageEnabled: canStore(() => window.localStorage),
+        sessionStorageEnabled: canStore(() => window.sessionStorage),
+        indexedDBEnabled: canStore(() => window.indexedDB),
+        colorGamut,
+        hdrSupported,
+      };
+
       return {
         main, worker, frame, clientHints,
         screen: { width: screen.width, height: screen.height, availWidth: screen.availWidth,
@@ -553,7 +849,7 @@ public enum SelfCheck {
         canvasMeasureText: page.measureText(text).width,
         canvasStable: draw() === draw(),
         markers: markersOf(window),
-        expectedZoneName, timeZoneNames,
+        expectedZoneName, timeZoneNames, sift,
       };
     })()
     """#

@@ -330,6 +330,7 @@ public final class BrowserRuntime: ObservableObject {
                     throw error
                 }
             }
+            DefaultBookmarksSeeder.seedIfNeeded(userDataDirectory: directory)
             let arguments = launchArguments(profile, directory: directory, relayPort: relay?.receipt.port)
                 + (overrides.headless ? ["--headless=new"] : []) + extraArguments
             let child = Process()

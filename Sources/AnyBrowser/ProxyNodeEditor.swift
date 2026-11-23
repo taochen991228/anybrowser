@@ -20,6 +20,7 @@ struct ProxyNodeEditor: View {
     @State private var username: String = ""
     @State private var password: String = ""
     @State private var showPassword: Bool = false
+    @State private var showCredentials: Bool = false
     @State private var lastWrittenText: String?
     @State private var pasteFeedback: (text: String, isError: Bool)?
     /// Incremented only on smart-paste so the active macOS NSTextField field editor flushes the
@@ -28,6 +29,10 @@ struct ProxyNodeEditor: View {
 
     private var availableSchemes: [String] {
         allowHTTPS ? ["http", "socks5", "https"] : ["http", "socks5"]
+    }
+
+    private var credentialsVisible: Bool {
+        showCredentials || !username.isEmpty || !password.isEmpty
     }
 
     var body: some View {
@@ -73,6 +78,20 @@ struct ProxyNodeEditor: View {
                 .help("从剪贴板自动识别协议、IP、端口、账号和密码")
                 .accessibilityIdentifier("\(identifierPrefix)-smart-paste")
 
+                if !credentialsVisible {
+                    Button {
+                        showCredentials = true
+                    } label: {
+                        Image(systemName: "key")
+                            .font(.system(size: 12))
+                            .foregroundColor(WorkbenchPalette.muted)
+                            .frame(width: 28, height: 34)
+                    }
+                    .buttonStyle(.plain)
+                    .help("填写账号密码")
+                    .accessibilityIdentifier("\(identifierPrefix)-show-credentials")
+                }
+
                 if !libraryEntries.isEmpty {
                     Menu {
                         ForEach(libraryEntries) { entry in
@@ -91,48 +110,50 @@ struct ProxyNodeEditor: View {
                 }
             }
 
-            // Row 2: Username + Password (with reveal toggle)
-            HStack(spacing: 8) {
-                TextField("账号", text: usernameBinding,
-                          prompt: Text("账号（可选）").foregroundColor(WorkbenchPalette.muted))
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12, design: .monospaced))
+            // Row 2: Username + Password (auto-expanded when credentials exist or toggled open)
+            if credentialsVisible {
+                HStack(spacing: 8) {
+                    TextField("账号", text: usernameBinding,
+                              prompt: Text("账号").foregroundColor(WorkbenchPalette.muted))
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12, design: .monospaced))
+                        .padding(.horizontal, 10)
+                        .frame(height: 32)
+                        .fieldSurface()
+                        .id("\(identifierPrefix)-user-\(smartPasteRevision)")
+                        .accessibilityIdentifier("\(identifierPrefix)-username")
+
+                    HStack(spacing: 4) {
+                        Group {
+                            if showPassword {
+                                TextField("密码", text: passwordBinding,
+                                          prompt: Text("密码").foregroundColor(WorkbenchPalette.muted))
+                            } else {
+                                SecureField("密码", text: passwordBinding,
+                                            prompt: Text("密码").foregroundColor(WorkbenchPalette.muted))
+                            }
+                        }
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12, design: .monospaced))
+                        .id("\(identifierPrefix)-pass-\(smartPasteRevision)")
+                        .accessibilityIdentifier("\(identifierPrefix)-password")
+
+                        if !password.isEmpty {
+                            Button {
+                                showPassword.toggle()
+                            } label: {
+                                Image(systemName: showPassword ? "eye.slash" : "eye")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(WorkbenchPalette.muted)
+                            }
+                            .buttonStyle(.plain)
+                            .help(showPassword ? "隐藏密码" : "显示密码")
+                        }
+                    }
                     .padding(.horizontal, 10)
                     .frame(height: 32)
                     .fieldSurface()
-                    .id("\(identifierPrefix)-user-\(smartPasteRevision)")
-                    .accessibilityIdentifier("\(identifierPrefix)-username")
-
-                HStack(spacing: 4) {
-                    Group {
-                        if showPassword {
-                            TextField("密码", text: passwordBinding,
-                                      prompt: Text("密码（可选）").foregroundColor(WorkbenchPalette.muted))
-                        } else {
-                            SecureField("密码", text: passwordBinding,
-                                        prompt: Text("密码（可选）").foregroundColor(WorkbenchPalette.muted))
-                        }
-                    }
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12, design: .monospaced))
-                    .id("\(identifierPrefix)-pass-\(smartPasteRevision)")
-                    .accessibilityIdentifier("\(identifierPrefix)-password")
-
-                    if !password.isEmpty {
-                        Button {
-                            showPassword.toggle()
-                        } label: {
-                            Image(systemName: showPassword ? "eye.slash" : "eye")
-                                .font(.system(size: 11))
-                                .foregroundColor(WorkbenchPalette.muted)
-                        }
-                        .buttonStyle(.plain)
-                        .help(showPassword ? "隐藏密码" : "显示密码")
-                    }
                 }
-                .padding(.horizontal, 10)
-                .frame(height: 32)
-                .fieldSurface()
             }
 
             if let feedback = pasteFeedback {
@@ -256,12 +277,9 @@ struct ProxyNodeEditor: View {
         username = ep.username ?? ""
         password = ep.password ?? ""
 
-        var summary = "已自动识别：\(ep.scheme.uppercased()) · \(ep.host):\(ep.port)"
+        var summary = "已识别：\(ep.scheme.uppercased()) · \(ep.host):\(ep.port)"
         if let user = ep.username, !user.isEmpty {
             summary += " · 账号 \(user)"
-        }
-        if !result.hadExplicitScheme {
-            summary += "（未指定协议，默认 \(ep.scheme.uppercased())，可在左侧切换）"
         }
         pasteFeedback = (summary, false)
         writeBack()

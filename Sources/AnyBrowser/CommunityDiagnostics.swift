@@ -52,8 +52,14 @@ struct CommunityDiagnosticsSection: View {
     var compact: Bool = false
     @ObservedObject var workbench: Workbench
 
-    private var availability: (allowed: Bool, reason: String?) {
+    private var availability: (allowed: Bool, willLaunch: Bool, reason: String?) {
         workbench.canOpenExternalPages(for: profileID, guardEnabled: guardEnabled, hasProxy: hasProxy)
+    }
+
+    private var openButtonTitle: String {
+        if !availability.willLaunch { return "在此 Profile 中打开" }
+        let needsSave = workbench.draft?.profile.id == profileID && (workbench.saved == nil || workbench.hasChanges)
+        return needsSave ? "保存并启动打开" : "启动并打开"
     }
 
     var body: some View {
@@ -62,19 +68,20 @@ struct CommunityDiagnosticsSection: View {
             HStack(alignment: .center, spacing: 8) {
                 Label("社区补充检查", systemImage: "safari")
                     .font(.system(size: compact ? 12 : 13, weight: .semibold))
-                Text("提示项，不参与熔断判定")
+                Text("已自动加入浏览器书签栏 · 提示项不参与熔断")
                     .font(.system(size: 11))
                     .foregroundColor(WorkbenchPalette.muted)
+                    .lineLimit(1)
                 Spacer(minLength: 8)
                 Button {
                     let urls = CommunityDiagnosticSite.all.map(\.url)
                     Task { await workbench.openInBrowser(urls, for: profileID) }
                 } label: {
-                    Label("一键打开两项", systemImage: "arrow.up.right.square")
+                    Label(state.willLaunch ? "启动并打开两项" : "一键打开两项", systemImage: "arrow.up.right.square")
                 }
                 .buttonStyle(WorkbenchButtonStyle(.quiet))
                 .disabled(!state.allowed)
-                .help(state.reason ?? "在当前 Profile 的浏览器中同时打开这两个检测页")
+                .help(state.reason ?? "在当前 Profile 的浏览器中同时打开这两个检测页（未启动时自动保存并启动）")
                 .accessibilityIdentifier("community-check-open-all")
             }
 
@@ -121,7 +128,7 @@ struct CommunityDiagnosticsSection: View {
     }
 
     private func siteCard(_ site: CommunityDiagnosticSite,
-                          state: (allowed: Bool, reason: String?)) -> some View {
+                          state: (allowed: Bool, willLaunch: Bool, reason: String?)) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 8) {
                 Image(systemName: site.icon)
@@ -152,7 +159,7 @@ struct CommunityDiagnosticsSection: View {
                     Task { await workbench.openInBrowser([site.url], for: profileID) }
                 } label: {
                     HStack(spacing: 4) {
-                        Text("在此 Profile 中打开")
+                        Text(openButtonTitle)
                         Image(systemName: "arrow.up.right")
                             .font(.system(size: 10, weight: .semibold))
                     }

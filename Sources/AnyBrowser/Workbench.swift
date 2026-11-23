@@ -568,8 +568,11 @@ final class Workbench: ObservableObject {
         let phase: SelfCheckRun.Phase
         if let endpoint = await coordinator.devToolsEndpoint(for: id) {
             do {
+                let shared = consistencyContext(for: id).profilesSharingExit
                 phase = .finished(try await SelfCheck.run(endpoint: endpoint, profile: profile,
-                                                          exit: coordinator.lastExit(for: id)?.exit))
+                                                          exit: coordinator.lastExit(for: id)?.exit,
+                                                          sharedExitProfiles: shared,
+                                                          fixedLanguage: PreferredLanguagePreference.activeLanguage))
             } catch {
                 phase = .failed(error.localizedDescription)
             }
@@ -671,32 +674,62 @@ final class Workbench: ObservableObject {
         }
     }
 
-    /// Whether external diagnostic pages can currently be opened inside this Profile's browser.
-    func canOpenExternalPages(for id: UUID, guardEnabled: Bool, hasProxy: Bool) -> (allowed: Bool, reason: String?) {
-        guard case let .running(_, _, ready) = state(for: id) else {
-            return (false, "启动浏览器后，可点击上方按钮在此 Profile 窗口内打开检测页。")
+    /// Whether external diagnostic pages can be opened inside this Profile's browser.
+    /// When the Profile is not yet saved or running, clicking the button will save & launch it automatically.
+    func canOpenExternalPages(for id: UUID, guardEnabled: Bool, hasProxy: Bool) -> (allowed: Bool, willLaunch: Bool, reason: String?) {
+        guard canWrite else {
+            return (false, false, "引擎尚未就绪，暂无法启动浏览器。")
         }
-        guard ready else {
-            return (false, "浏览器调试端口尚未就绪，请稍候。")
-        }
-        if guardEnabled && hasProxy {
-            switch gateStatus(for: id) {
-            case .open, .unprotected:
-                return (true, nil)
-            case .checking:
-                return (false, "正在核验出口 IP，放行后可打开检测页。")
-            case .paused:
-                return (false, "当前外网已暂停，请先点击「复检并恢复」再打开检测页。")
-            case .tripped:
-                return (false, "当前出口已触发熔断，外网处于阻断状态，无法打开外部检测页。")
+        switch state(for: id) {
+        case .stopped, .failed:
+            return (true, true, nil)
+        case .starting, .stopping:
+            return (false, false, "浏览器正在启动或停止，请稍候。")
+        case .running(_, _, let ready):
+            guard ready else {
+                return (false, false, "浏览器调试端口尚未就绪，请稍候。")
             }
+            if guardEnabled && hasProxy {
+                switch gateStatus(for: id) {
+                case .open, .unprotected:
+                    return (true, false, nil)
+                case .checking:
+                    return (false, false, "正在核验出口 IP，放行后可打开检测页。")
+                case .paused:
+                    return (false, false, "当前外网已暂停，请先点击「复检并恢复」再打开检测页。")
+                case .tripped:
+                    return (false, false, "当前出口已触发熔断，外网处于阻断状态，无法打开外部检测页。")
+                }
+            }
+            return (true, false, nil)
         }
-        return (true, nil)
     }
 
-    /// Opens one or more URLs strictly inside the running Profile's Chromium browser.
+    /// Opens one or more URLs strictly inside this Profile's Chromium browser.
+    /// If the Profile is not running yet (or has unsaved changes), saves and launches it first.
     func openInBrowser(_ urls: [String], for id: UUID) async {
         guard let coordinator else { return }
+        if !state(for: id).isRunning {
+            guard draft?.profile.id == id else {
+                notice = Notice(text: "请先选中该 Profile 再打开检测页。", isError: true)
+                return
+            }
+            if saved == nil || hasChanges {
+                guard save() else { return }
+            }
+            await launch()
+            guard case .running(_, _, true) = state(for: id) else { return }
+            if let profile = profiles.first(where: { $0.id == id }),
+               profile.proxyGuard.enabled,
+               !profile.proxy.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                switch gateStatus(for: id) {
+                case .open, .unprotected:
+                    break
+                default:
+                    return
+                }
+            }
+        }
         do {
             try await coordinator.openPages(urls, in: id)
         } catch {

@@ -60,19 +60,56 @@ struct SelfCheckSheet: View {
         case .failed(let message):
             ErrorLabel("自检没有完成：\(message)")
         case .finished(let report):
+            let configItems = report.items.filter { $0.group == .config }
+            let siftItems = report.items.filter { $0.group == .sift }
             summary(report)
             ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(report.items, id: \.id) { item in
-                        row(item)
-                        if item.id != report.items.last?.id { Divider() }
+                VStack(alignment: .leading, spacing: 12) {
+                    if !siftItems.isEmpty {
+                        sectionHeader(title: "Sift (s.js v122) 风控专项检查", items: siftItems)
+                        itemList(siftItems)
                     }
+                    sectionHeader(title: "基础配置与多域一致性", items: configItems)
+                    itemList(configItems)
                 }
             }
-            .frame(maxHeight: 420)
-            .fieldSurface()
+            .frame(maxHeight: 440)
             .accessibilityIdentifier("self-check-items")
         }
+    }
+
+    private func sectionHeader(title: String, items: [SelfCheckReport.Item]) -> some View {
+        let failed = items.filter { $0.status == .fail }.count
+        let info = items.filter { $0.status == .info }.count
+        return HStack(spacing: 6) {
+            Text(title)
+                .font(.system(size: 12, weight: .semibold))
+            Spacer()
+            if failed > 0 {
+                Text("\(failed) 项风险")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(WorkbenchPalette.danger)
+            } else if info > 0 {
+                Text("通过 · \(info) 项提示")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(WorkbenchPalette.amber)
+            } else {
+                Text("全部通过")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(WorkbenchPalette.green)
+            }
+        }
+        .padding(.horizontal, 2)
+    }
+
+    private func itemList(_ items: [SelfCheckReport.Item]) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(items, id: \.id) { item in
+                row(item)
+                if item.id != items.last?.id { Divider() }
+            }
+        }
+        .fieldSurface()
     }
 
     private func summary(_ report: SelfCheckReport) -> some View {
