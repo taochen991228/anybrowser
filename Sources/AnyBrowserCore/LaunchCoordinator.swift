@@ -45,6 +45,9 @@ public final class LaunchCoordinator: ObservableObject {
     @Published public internal(set) var archiving: Set<UUID> = []
     /// The Profiles that existed when a restore began; every Profile it adds is busy until it ends.
     @Published public internal(set) var restoreBaseline: Set<UUID>?
+    /// Live egress-gate status per running Profile (`open`, `checking`, `paused`, `tripped`).
+    @Published public internal(set) var gateStatuses: [UUID: ProfileGateStatus] = [:]
+    var gateWatchdogs: [UUID: Task<Void, Never>] = [:]
 
     /// How many browsers start at the same time, whoever asked; the others wait in turn. Each
     /// launch's readiness timeout only begins once it has a slot.
@@ -91,6 +94,7 @@ public final class LaunchCoordinator: ObservableObject {
 
     deinit {
         monitor?.cancel()
+        for task in gateWatchdogs.values { task.cancel() }
         if let activity { ProcessInfo.processInfo.endActivity(activity) }
     }
 
@@ -142,7 +146,10 @@ public final class LaunchCoordinator: ObservableObject {
         startedOptions.startURLs = []
         storedOptions.startURLs = []
         if launched.fingerprint != stored.fingerprint || launched.proxy != stored.proxy
-            || launched.transitProxy != stored.transitProxy || startedOptions != storedOptions {
+            || launched.transitProxies != stored.transitProxies
+            || launched.proxyGuard.enabled != stored.proxyGuard.enabled
+            || launched.proxyGuard.blockPrivateNetworks != stored.proxyGuard.blockPrivateNetworks
+            || startedOptions != storedOptions {
             return true
         }
         // A different account takes effect on restart; clearing the account does not sign the extension
@@ -225,10 +232,21 @@ public final class LaunchCoordinator: ObservableObject {
         }
         var started = profile
         started.passkeyBox = effectiveAccount(for: profile)
+        let gateHook: (@MainActor () async -> [String])?
+        if profile.proxyGuard.enabled, (try? profile.proxyChain()) != nil {
+            gateHook = { [weak self] in
+                guard let self else { return [] }
+                return await self.verifyAndArmGateOnLaunch(for: id)
+            }
+        } else {
+            gateHook = nil
+        }
         let outcome: LaunchOutcome
         do {
-            outcome = try await runtime.start(profile, passkeyBox: started.passkeyBox, overrides: overrides)
+            outcome = try await runtime.start(profile, passkeyBox: started.passkeyBox, overrides: overrides,
+                                              gateCheck: gateHook)
         } catch {
+            clearGateState(for: id)
             exitReview?.discard()
             throw error
         }
@@ -276,6 +294,7 @@ public final class LaunchCoordinator: ObservableObject {
         launched[id] = nil
         // Stopped here: it will not relaunch itself.
         exits[id] = nil
+        clearGateState(for: id)
     }
 
     func profile(_ id: UUID) -> BrowserProfile? { store.profiles.first { $0.id == id } }
@@ -344,6 +363,7 @@ public final class LaunchCoordinator: ObservableObject {
         let now = ProcessInfo.processInfo.systemUptime
         for (id, state) in states where state == .stopped {
             if case .running = runtime.status(for: id) { exits[id] = now }
+            clearGateState(for: id)
         }
         updateActivity(states: states)
     }
@@ -401,10 +421,10 @@ final class PreflightCache {
     private var checks: [String: Task<String?, Never>] = [:]
 
     func warning(for proxy: String, check: @escaping (String) async -> String?) async -> String? {
-        guard let endpoint = try? ProxyEndpoint.parse(proxy) else { return nil }
-        if let running = checks[endpoint.url] { return await running.value }
+        guard let chain = try? ProxyChain.parse(spec: proxy) else { return nil }
+        if let running = checks[chain.key] { return await running.value }
         let task = Task { await check(proxy) }
-        checks[endpoint.url] = task
+        checks[chain.key] = task
         return await task.value
     }
 }

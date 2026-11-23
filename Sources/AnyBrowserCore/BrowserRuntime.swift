@@ -133,6 +133,8 @@ public final class BrowserRuntime: ObservableObject {
     let caches: URL?
     private let localSession: URLSession
     private var children: [UUID: Process] = [:]
+    /// Live control channels to guarded Profiles' `AnyBrowserRelay` helpers.
+    private var relayControls: [UUID: RelayControl] = [:]
     /// Exit sources for running browsers that are not children of this process: adopted after
     /// AnyBrowser restarted, or relaunched by the browser itself (chrome://restart).
     private var watchers: [UUID: (pid: Int32, source: DispatchSourceProcess)] = [:]
@@ -221,6 +223,22 @@ public final class BrowserRuntime: ObservableObject {
         return application.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
     }
 
+    public func hasRelayControl(for id: UUID) -> Bool {
+        relayControls[id]?.isOpen == true
+    }
+
+    /// Opens or renews the egress gate on a running Profile's relay helper.
+    @discardableResult
+    public func openRelayGate(for id: UUID, lease: TimeInterval? = ProxyGuardSettings.defaultLeaseSeconds) -> Bool {
+        relayControls[id]?.openGate(lease: lease) ?? false
+    }
+
+    /// Immediately closes the egress gate on a running Profile's relay helper and kills active connections.
+    @discardableResult
+    public func closeRelayGate(for id: UUID, reason: String) -> Bool {
+        relayControls[id]?.closeGate(reason: reason) ?? false
+    }
+
     public func matchesRunningConfiguration(_ profile: BrowserProfile) -> Bool? {
         guard case let .running(pid, _, _) = status(for: profile.id) else { return nil }
         let directory = dataDirectory(for: profile.id)
@@ -231,8 +249,9 @@ public final class BrowserRuntime: ObservableObject {
         var relayPort: Int?
         if let relay = receipt.relay {
             guard ownsRelay(relay, directory: directory),
-                  let chain = try? ProxyChain.parse(proxy: profile.proxy, transitProxy: profile.transitProxy),
-                  chain.needsRelay, relay.upstream == RelayReceipt.digest(chain) else { return false }
+                  let chain = try? ProxyChain.parse(proxy: profile.proxy, transitProxies: profile.transitProxies),
+                  (chain.needsRelay || profile.proxyGuard.enabled),
+                  relay.upstream == RelayReceipt.digest(chain, guardSettings: profile.proxyGuard) else { return false }
             relayPort = relay.port
         }
         return arguments.dropFirst().elementsEqual(launchArguments(profile, directory: directory, relayPort: relayPort))
@@ -240,10 +259,12 @@ public final class BrowserRuntime: ObservableObject {
 
     /// Starts the Profile's browser. Passkey Box signs in with `passkeyBox` when it is set.
     /// `startedFresh` is false when it found the Profile's browser already running and left it as it was.
-    /// Start pages open once the browser is ready; problems with them come back as `warnings`.
+    /// Start pages open once the browser is ready (and after `gateCheck`, when provided); problems
+    /// come back as `warnings`.
     @discardableResult
     public func start(_ profile: BrowserProfile, passkeyBox: PasskeyBoxAccount? = nil,
-                      overrides: LaunchOverrides = LaunchOverrides()) async throws -> LaunchOutcome {
+                      overrides: LaunchOverrides = LaunchOverrides(),
+                      gateCheck: (@MainActor () async -> [String])? = nil) async throws -> LaunchOutcome {
         let profile = try profile.validated()
         let id = profile.id
         guard status(for: id) != .starting && status(for: id) != .stopping else { return LaunchOutcome(startedFresh: false) }
@@ -299,9 +320,11 @@ public final class BrowserRuntime: ObservableObject {
             log.read(from: output.fileHandleForReading)
             // The relay has to listen before the browser starts, since its port goes into the arguments.
             var relay: RelayLaunch?
-            if let chain = try ProxyChain.parse(proxy: profile.proxy, transitProxy: profile.transitProxy), chain.needsRelay {
+            if let chain = try ProxyChain.parse(proxy: profile.proxy, transitProxies: profile.transitProxies),
+               chain.needsRelay || profile.proxyGuard.enabled {
                 do {
-                    relay = try await startRelay(to: chain, directory: directory, output: output, log: log)
+                    relay = try await startRelay(to: chain, guardSettings: profile.proxyGuard,
+                                                 directory: directory, output: output, log: log)
                 } catch {
                     output.fileHandleForReading.readabilityHandler = nil
                     throw error
@@ -329,7 +352,14 @@ public final class BrowserRuntime: ObservableObject {
                 throw error
             }
             children[id] = child
-            relay?.hand(over: child.processIdentifier)
+            if let relay {
+                relay.hand(over: child.processIdentifier, keepControl: profile.proxyGuard.enabled)
+                relayControls[id]?.close()
+                relayControls[id] = profile.proxyGuard.enabled ? relay.control : nil
+            } else {
+                relayControls[id]?.close()
+                relayControls[id] = nil
+            }
             var launchReceipt: Receipt?
             do {
                 let details = try PrivateDirectory.check(directory)
@@ -345,6 +375,10 @@ public final class BrowserRuntime: ObservableObject {
                     if let endpoint = await verifiedEndpoint(receipt, directory: directory) {
                         let placeholders = Self.placeholderCount(arguments)
                         var warnings: [String] = []
+                        // Verify and open the egress gate (when guarded) before any start URL navigates.
+                        if let gateCheck {
+                            warnings += await gateCheck()
+                        }
                         // Before the first navigation, so the identity is settled when the page loads.
                         if !startURLs.isEmpty {
                             let seeding = await Self.seedStripeIdentity(profile, startURLs: startURLs,
@@ -441,6 +475,8 @@ public final class BrowserRuntime: ObservableObject {
                 try await Task.sleep(nanoseconds: force ? 50_000_000 : 100_000_000)
             }
             try? FileManager.default.removeItem(at: receiptURL(directory))
+            relayControls[id]?.close()
+            relayControls[id] = nil
             await endRelay(receipt.relay, directory: directory)
             stopWatching(id)
             states[id] = .stopped
@@ -513,6 +549,8 @@ public final class BrowserRuntime: ObservableObject {
     private func childExited(id: UUID, pid: Int32, exit: ExitStatus) {
         guard children[id]?.processIdentifier == pid else { return }
         children[id] = nil
+        relayControls[id]?.close()
+        relayControls[id] = nil
         logs[id]?.note("Chromium 已退出（\(exit)）")
         if case .running(let runningPID, _, _) = status(for: id), runningPID == pid {
             states[id] = .stopped

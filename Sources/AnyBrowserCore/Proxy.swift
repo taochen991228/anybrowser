@@ -195,34 +195,69 @@ public struct ProxyChain: Equatable, Sendable {
     /// Human-readable route without credentials.
     public var summary: String { hops.map(\.server).joined(separator: " → ") }
 
-    /// Parses an exit proxy with an optional transit (first-hop) proxy.
-    public static func parse(proxy: String, transitProxy: String = "",
+    /// Parses an exit proxy with zero or more transit proxies (in traffic order: first hop first).
+    public static func parse(proxy: String, transitProxies: [String],
                              allowingSOCKSCredentials: Bool = true) throws -> ProxyChain? {
+        let trimmedTransits = transitProxies.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         let exitEndpoint = try ProxyEndpoint.parse(proxy, allowingSOCKSCredentials: allowingSOCKSCredentials)
-        let transitEndpoint = try ProxyEndpoint.parse(transitProxy, allowingSOCKSCredentials: allowingSOCKSCredentials)
+        let nonEmptyTransits = trimmedTransits.filter { !$0.isEmpty }
         guard let exitEndpoint else {
-            if transitEndpoint != nil {
-                throw ProfileError.invalid("填写前置中转代理时，必须同时填写代理地址。")
+            if !nonEmptyTransits.isEmpty {
+                throw ProfileError.invalid("填写前置中转代理时，必须同时填写最终出口代理地址。")
             }
             return nil
         }
-        guard let transitEndpoint else { return ProxyChain(hops: [exitEndpoint]) }
-        guard exitEndpoint.scheme != "https" else {
-            throw ProfileError.invalid("链式代理的出口代理目前支持 HTTP 和 SOCKS5，暂不支持 HTTPS 代理作为第二跳。")
+        if trimmedTransits.contains(where: \.isEmpty) {
+            throw ProfileError.invalid("代理链中存在空白的中转节点，请填写地址或移除该跳。")
         }
-        return ProxyChain(hops: [transitEndpoint, exitEndpoint])
+        var hops: [ProxyEndpoint] = []
+        for (index, raw) in nonEmptyTransits.enumerated() {
+            guard let hop = try ProxyEndpoint.parse(raw, allowingSOCKSCredentials: allowingSOCKSCredentials) else {
+                throw ProfileError.invalid("第 \(index + 1) 跳中转代理地址不能为空。")
+            }
+            if index > 0, hop.scheme == "https" {
+                throw ProfileError.invalid("第 \(index + 1) 跳代理目前支持 HTTP 和 SOCKS5，暂不支持 HTTPS 代理作为后续跳。")
+            }
+            hops.append(hop)
+        }
+        if !hops.isEmpty, exitEndpoint.scheme == "https" {
+            throw ProfileError.invalid("链式代理的最终出口目前支持 HTTP 和 SOCKS5，暂不支持 HTTPS 代理作为后续跳。")
+        }
+        hops.append(exitEndpoint)
+        guard hops.count <= 5 else {
+            throw ProfileError.invalid("代理链最多支持 5 跳（4 个中转 + 1 个最终出口）。")
+        }
+        var seen: Set<String> = []
+        for hop in hops where !seen.insert(hop.url).inserted {
+            throw ProfileError.invalid("代理链不能重复使用同一个节点：\(hop.server)")
+        }
+        return ProxyChain(hops: hops)
     }
 
-    /// Combines `proxy` and optional `transitProxy` into one lookup/cache string (`proxy` alone when
-    /// unchained, or `transitProxy -> proxy` when chained).
-    public static func spec(proxy: String, transitProxy: String = "") -> String {
+    /// Parses an exit proxy with an optional single transit proxy (convenience overload).
+    public static func parse(proxy: String, transitProxy: String = "",
+                             allowingSOCKSCredentials: Bool = true) throws -> ProxyChain? {
+        let trimmed = transitProxy.trimmingCharacters(in: .whitespacesAndNewlines)
+        return try parse(proxy: proxy, transitProxies: trimmed.isEmpty ? [] : [trimmed],
+                         allowingSOCKSCredentials: allowingSOCKSCredentials)
+    }
+
+    /// Combines `proxy` and optional `transitProxies` into one lookup/cache string (`proxy` alone
+    /// when unchained, or `hop1 -> hop2 -> exit` when chained).
+    public static func spec(proxy: String, transitProxies: [String]) -> String {
         let exitText = proxy.trimmingCharacters(in: .whitespacesAndNewlines)
-        let transitText = transitProxy.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !transitText.isEmpty else { return exitText }
-        return "\(transitText)\(separator)\(exitText)"
+        let transits = transitProxies.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard !transits.isEmpty else { return exitText }
+        return (transits + [exitText]).joined(separator: separator)
     }
 
-    /// Parses either a single proxy address or a `hop1 -> hop2` chain specification.
+    /// Combines `proxy` and optional single `transitProxy`.
+    public static func spec(proxy: String, transitProxy: String = "") -> String {
+        let trimmed = transitProxy.trimmingCharacters(in: .whitespacesAndNewlines)
+        return spec(proxy: proxy, transitProxies: trimmed.isEmpty ? [] : [trimmed])
+    }
+
+    /// Parses either a single proxy address or a `hop1 -> hop2 -> ...` chain specification.
     public static func parse(spec text: String, allowingSOCKSCredentials: Bool = true) throws -> ProxyChain? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -231,17 +266,9 @@ public struct ProxyChain: Equatable, Sendable {
                 .map { ProxyChain(hops: [$0]) }
         }
         let parts = trimmed.components(separatedBy: separator)
-        var hops: [ProxyEndpoint] = []
-        for (index, part) in parts.enumerated() {
-            guard let endpoint = try ProxyEndpoint.parse(part, allowingSOCKSCredentials: allowingSOCKSCredentials) else {
-                throw ProfileError.invalid("链式代理包含空的节点地址。")
-            }
-            if index > 0, endpoint.scheme == "https" {
-                throw ProfileError.invalid("链式代理的后续节点目前支持 HTTP 和 SOCKS5，暂不支持 HTTPS 代理作为后续跳。")
-            }
-            hops.append(endpoint)
-        }
-        return hops.isEmpty ? nil : ProxyChain(hops: hops)
+        guard let last = parts.last else { return nil }
+        return try parse(proxy: last, transitProxies: Array(parts.dropLast()),
+                         allowingSOCKSCredentials: allowingSOCKSCredentials)
     }
 }
 

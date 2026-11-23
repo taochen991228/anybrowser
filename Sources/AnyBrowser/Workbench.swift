@@ -603,6 +603,53 @@ final class Workbench: ObservableObject {
         one.trimmingCharacters(in: .whitespacesAndNewlines) == other.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    func gateStatus(for id: UUID) -> ProfileGateStatus {
+        coordinator?.gateStatus(for: id) ?? .unprotected
+    }
+
+    func pauseNetwork(_ id: UUID) {
+        coordinator?.pauseNetwork(for: id)
+        notice = Notice(text: "已手动暂停该 Profile 的外网连接，现有连接已切断。")
+    }
+
+    func recheckNetwork(_ id: UUID) async {
+        guard let coordinator else { return }
+        let opened = await coordinator.recheckAndResume(for: id)
+        if opened {
+            notice = Notice(text: "出口 IP 校验通过，已恢复联网。")
+        } else if case .tripped(let reason, _, _, _) = coordinator.gateStatus(for: id) {
+            notice = Notice(text: reason, isError: true)
+        }
+    }
+
+    func rebindPinnedIP(_ id: UUID, to exit: ProxyExit) {
+        guard let coordinator else { return }
+        do {
+            try coordinator.rebindPinnedIP(for: id, to: exit)
+            if var current = draft, current.profile.id == id {
+                current.profile.proxyGuard.pinnedIP = exit.ip
+                draft = current
+            }
+            notice = Notice(text: "已将静态出口 IP 锁定为 \(exit.ip)。")
+        } catch {
+            show(error)
+        }
+    }
+
+    func clearPinnedIP(_ id: UUID) {
+        guard let coordinator else { return }
+        do {
+            try coordinator.clearPinnedIP(for: id)
+            if var current = draft, current.profile.id == id {
+                current.profile.proxyGuard.pinnedIP = ""
+                draft = current
+            }
+            notice = Notice(text: "已清除静态出口 IP 绑定。")
+        } catch {
+            show(error)
+        }
+    }
+
     /// Brings the Profile's browser windows to the front.
     func showWindows(_ id: UUID) {
         guard coordinator?.activate(id) == true else {

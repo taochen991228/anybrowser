@@ -163,9 +163,10 @@ public struct BrowserProfile: Identifiable, Codable, Equatable, Sendable {
     public var port: Int
     public var fingerprint: FingerprintSettings
     public var proxy: String
-    /// Optional first-hop transit proxy for proxy chaining (e.g. local Clash `127.0.0.1:7890`).
-    /// Empty means direct connection to `proxy`.
-    public var transitProxy: String
+    /// Ordered transit proxy hops dialed before `proxy` (first hop first). Empty means single-hop.
+    public var transitProxies: [String]
+    /// Strict static-IP + anti-CN fail-closed egress guard settings for this Profile's proxy.
+    public var proxyGuard: ProxyGuardSettings
     /// Free-form group shown in the sidebar; empty means ungrouped.
     public var group: String
     public var notes: String
@@ -182,7 +183,8 @@ public struct BrowserProfile: Identifiable, Codable, Equatable, Sendable {
     public var deviceIdentity: String?
 
     public init(id: UUID = UUID(), name: String, port: Int, fingerprint: FingerprintSettings,
-                proxy: String = BrowserProfile.defaultProxy, transitProxy: String = "",
+                proxy: String = BrowserProfile.defaultProxy, transitProxies: [String] = [],
+                transitProxy: String = "", proxyGuard: ProxyGuardSettings = ProxyGuardSettings(),
                 group: String = "", notes: String = "",
                 passkeyBox: PasskeyBoxAccount? = nil, launch: LaunchOptions = LaunchOptions(),
                 tags: [String] = [], accountStatus: AccountStatus? = nil,
@@ -192,7 +194,9 @@ public struct BrowserProfile: Identifiable, Codable, Equatable, Sendable {
         self.port = port
         self.fingerprint = fingerprint
         self.proxy = proxy
-        self.transitProxy = transitProxy
+        let legacy = transitProxy.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.transitProxies = !transitProxies.isEmpty ? transitProxies : (legacy.isEmpty ? [] : [legacy])
+        self.proxyGuard = proxyGuard
         self.group = group
         self.notes = notes
         self.passkeyBox = passkeyBox
@@ -202,6 +206,11 @@ public struct BrowserProfile: Identifiable, Codable, Equatable, Sendable {
         self.deviceIdentity = deviceIdentity
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case id, name, port, fingerprint, proxy, transitProxies, transitProxy, proxyGuard
+        case group, notes, passkeyBox, launch, tags, accountStatus, deviceIdentity
+    }
+
     public init(from decoder: Decoder) throws {
         let data = try decoder.container(keyedBy: CodingKeys.self)
         id = try data.decode(UUID.self, forKey: .id)
@@ -209,7 +218,15 @@ public struct BrowserProfile: Identifiable, Codable, Equatable, Sendable {
         port = try data.decode(Int.self, forKey: .port)
         fingerprint = try data.decode(FingerprintSettings.self, forKey: .fingerprint)
         proxy = try data.decodeIfPresent(String.self, forKey: .proxy) ?? Self.defaultProxy
-        transitProxy = try data.decodeIfPresent(String.self, forKey: .transitProxy) ?? ""
+        if let list = try data.decodeIfPresent([String].self, forKey: .transitProxies) {
+            transitProxies = list
+        } else if let legacy = try data.decodeIfPresent(String.self, forKey: .transitProxy),
+                  !legacy.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            transitProxies = [legacy]
+        } else {
+            transitProxies = []
+        }
+        proxyGuard = try data.decodeIfPresent(ProxyGuardSettings.self, forKey: .proxyGuard) ?? ProxyGuardSettings()
         group = try data.decodeIfPresent(String.self, forKey: .group) ?? ""
         notes = try data.decodeIfPresent(String.self, forKey: .notes) ?? ""
         passkeyBox = try data.decodeIfPresent(PasskeyBoxAccount.self, forKey: .passkeyBox)
@@ -220,15 +237,40 @@ public struct BrowserProfile: Identifiable, Codable, Equatable, Sendable {
         deviceIdentity = try data.decodeIfPresent(String.self, forKey: .deviceIdentity)
     }
 
-    /// Combined proxy route spec (`proxy` when unchained, or `transitProxy -> proxy` when chained).
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(name, forKey: .name)
+        try container.encode(port, forKey: .port)
+        try container.encode(fingerprint, forKey: .fingerprint)
+        try container.encode(proxy, forKey: .proxy)
+        try container.encode(transitProxies, forKey: .transitProxies)
+        try container.encode(proxyGuard, forKey: .proxyGuard)
+        try container.encode(group, forKey: .group)
+        try container.encode(notes, forKey: .notes)
+        try container.encodeIfPresent(passkeyBox, forKey: .passkeyBox)
+        try container.encode(launch, forKey: .launch)
+        try container.encode(tags, forKey: .tags)
+        try container.encodeIfPresent(accountStatus, forKey: .accountStatus)
+        try container.encodeIfPresent(deviceIdentity, forKey: .deviceIdentity)
+    }
+
+    /// Combined proxy route spec (`proxy` when unchained, or `hop1 -> hop2 -> proxy` when chained).
     public var proxySpec: String {
-        ProxyChain.spec(proxy: proxy, transitProxy: transitProxy)
+        ProxyChain.spec(proxy: proxy, transitProxies: transitProxies)
     }
 
     /// Parsed proxy chain for this Profile, or nil when no proxy is configured.
     public func proxyChain(allowingSOCKSCredentials: Bool = true) throws -> ProxyChain? {
-        try ProxyChain.parse(proxy: proxy, transitProxy: transitProxy,
+        try ProxyChain.parse(proxy: proxy, transitProxies: transitProxies,
                              allowingSOCKSCredentials: allowingSOCKSCredentials)
+    }
+
+    /// Whether this Profile's browser must launch through `AnyBrowserRelay`: true for any multi-hop
+    /// chain, any proxy with credentials, or any proxied Profile with `proxyGuard` enabled.
+    public var requiresRelay: Bool {
+        guard let chain = try? proxyChain() else { return false }
+        return chain.needsRelay || proxyGuard.enabled
     }
 }
 
@@ -310,8 +352,9 @@ extension BrowserProfile {
         }
         try result.fingerprint.validate()
         result.proxy = proxy.trimmingCharacters(in: .whitespacesAndNewlines)
-        result.transitProxy = transitProxy.trimmingCharacters(in: .whitespacesAndNewlines)
-        _ = try ProxyChain.parse(proxy: result.proxy, transitProxy: result.transitProxy)
+        result.transitProxies = transitProxies.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        _ = try ProxyChain.parse(proxy: result.proxy, transitProxies: result.transitProxies)
+        result.proxyGuard = try proxyGuard.validated()
         result.group = group.trimmingCharacters(in: .whitespacesAndNewlines)
         guard result.group.count <= 40, result.group.unicodeScalars.count <= 320,
               !result.group.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
@@ -340,9 +383,9 @@ extension BrowserProfile {
             // The window's name in the Window and Dock menus, in place of the page title.
             "--window-name=\(name)",
         ]
-        if let chain = try? ProxyChain.parse(proxy: proxy, transitProxy: transitProxy) {
+        if let chain = try? ProxyChain.parse(proxy: proxy, transitProxies: transitProxies) {
             // The relay looks like a proxy without sign-in, and keeps host names for the upstream to resolve.
-            if chain.needsRelay, let relayPort {
+            if (chain.needsRelay || proxyGuard.enabled), let relayPort {
                 arguments.append("--proxy-server=http://127.0.0.1:\(relayPort)")
             } else {
                 arguments.append("--proxy-server=\(chain.exit.server)")

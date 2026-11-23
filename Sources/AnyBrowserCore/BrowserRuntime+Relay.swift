@@ -12,11 +12,54 @@ struct RelayReceipt: Codable, Equatable {
     let upstream: String
 
     static func digest(_ endpoint: ProxyEndpoint) -> String {
-        digest(ProxyChain(hops: [endpoint]))
+        digest(ProxyChain(hops: [endpoint]), guardSettings: ProxyGuardSettings(enabled: false, blockPrivateNetworks: false))
     }
 
-    static func digest(_ chain: ProxyChain) -> String {
-        SHA256.hash(data: Data(chain.key.utf8)).map { String(format: "%02x", $0) }.joined()
+    static func digest(_ chain: ProxyChain, guardSettings: ProxyGuardSettings = ProxyGuardSettings(enabled: false, blockPrivateNetworks: false)) -> String {
+        let suffix = guardSettings.enabled ? "|guard:\(guardSettings.blockPrivateNetworks ? "priv" : "open")" : ""
+        return SHA256.hash(data: Data((chain.key + suffix).utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+/// Live stdin command channel to a running `AnyBrowserRelay` helper (used for `watch` and live
+/// `gate open`/`gate close` control without restarting Chromium).
+final class RelayControl {
+    private var fd: Int32
+
+    init(fd: Int32) {
+        self.fd = fd
+    }
+
+    deinit {
+        close()
+    }
+
+    var isOpen: Bool { fd >= 0 }
+
+    @discardableResult
+    func send(_ line: String) -> Bool {
+        guard fd >= 0 else { return false }
+        return RelayLaunch.write(line, to: fd)
+    }
+
+    @discardableResult
+    func openGate(lease: TimeInterval?) -> Bool {
+        if let lease, lease > 0 {
+            return send("gate open \(Int(lease.rounded()))\n")
+        }
+        return send("gate open 0\n")
+    }
+
+    @discardableResult
+    func closeGate(reason: String) -> Bool {
+        let clean = reason.replacingOccurrences(of: "\r", with: " ").replacingOccurrences(of: "\n", with: " ")
+        return send("gate close \(clean)\n")
+    }
+
+    func close() {
+        guard fd >= 0 else { return }
+        Darwin.close(fd)
+        fd = -1
     }
 }
 
@@ -24,25 +67,20 @@ struct RelayReceipt: Codable, Equatable {
 final class RelayLaunch {
     let process: Process
     let receipt: RelayReceipt
-    private var input: Int32
+    let control: RelayControl
 
     init(process: Process, receipt: RelayReceipt, input: Int32) {
         self.process = process
         self.receipt = receipt
-        self.input = input
+        self.control = RelayControl(fd: input)
     }
 
-    deinit {
-        if input >= 0 { close(input) }
-    }
-
-    /// From now on the helper lives as long as the browser `pid`. Closing its input changes nothing
-    /// for it; until then it watched AnyBrowser, so that a launch cut short does not leave it behind.
-    func hand(over pid: Int32) {
-        guard input >= 0 else { return }
-        _ = Self.write("watch \(pid)\n", to: input)
-        close(input)
-        input = -1
+    /// From now on the helper lives as long as the browser `pid`. When `keepControl` is false, the
+    /// stdin pipe is closed immediately; when true (guarded Profiles), it stays open for live gate
+    /// lease renewals and emergency trips.
+    func hand(over pid: Int32, keepControl: Bool = false) {
+        _ = control.send("watch \(pid)\n")
+        if !keepControl { control.close() }
     }
 
     @discardableResult
@@ -65,11 +103,14 @@ extension BrowserRuntime {
 
     /// Starts the Profile's relay to `chain` and waits until it listens. Its output joins the
     /// browser's launch log. Fails without leaving a process behind.
-    func startRelay(to chain: ProxyChain, directory: URL, output: Pipe, log: LaunchLog) async throws -> RelayLaunch {
+    func startRelay(to chain: ProxyChain, guardSettings: ProxyGuardSettings = ProxyGuardSettings(enabled: false, blockPrivateNetworks: false),
+                    directory: URL, output: Pipe, log: LaunchLog) async throws -> RelayLaunch {
         guard let executable = engine.relayExecutable else {
             throw BrowserRuntimeError.message(chain.isChained
-                ? "此 AnyBrowser 缺少代理中继组件，无法使用链式代理。请重新安装 AnyBrowser，或清空前置中转代理。"
-                : "此 AnyBrowser 缺少代理中继组件，无法使用带账号密码的代理。请重新安装 AnyBrowser，或去掉代理的账号密码。")
+                ? "此 AnyBrowser 缺少代理中继组件，无法使用链式代理。请重新安装 AnyBrowser，或改为单节点代理。"
+                : guardSettings.enabled
+                    ? "此 AnyBrowser 缺少代理中继组件，无法启用静态 IP 熔断保护。请重新安装 AnyBrowser。"
+                    : "此 AnyBrowser 缺少代理中继组件，无法使用带账号密码的代理。请重新安装 AnyBrowser，或去掉代理的账号密码。")
         }
         let portFile = relayPortFile(directory)
         unlink(portFile.path)
@@ -99,6 +140,11 @@ extension BrowserRuntime {
         if chain.isChained {
             configuration["chain"] = chain.hops.map(\.url)
         }
+        if guardSettings.enabled {
+            configuration["gateClosed"] = true
+            configuration["gateReason"] = "等待首次出口 IP 验证"
+            configuration["blockPrivateNetworks"] = guardSettings.blockPrivateNetworks
+        }
         let line = String(decoding: try JSONSerialization.data(withJSONObject: configuration), as: UTF8.self) + "\n"
         var receipt: RelayReceipt?
         if writer >= 0, RelayLaunch.write(line, to: writer) {
@@ -106,7 +152,7 @@ extension BrowserRuntime {
                 if let port = readPort(portFile), ProcessInspection.hasLoopbackDebugListener(pid: helper.processIdentifier, port: port),
                    let stamp = ProcessStamp.read(helper.processIdentifier) {
                     receipt = RelayReceipt(pid: helper.processIdentifier, stamp: stamp, port: port,
-                                           upstream: RelayReceipt.digest(chain))
+                                           upstream: RelayReceipt.digest(chain, guardSettings: guardSettings))
                 }
                 return receipt != nil || !helper.isRunning
             }

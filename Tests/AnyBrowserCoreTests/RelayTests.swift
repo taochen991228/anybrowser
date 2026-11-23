@@ -381,4 +381,38 @@ struct RelayTests {
             return
         }
     }
+
+    @Test("Egress gate starts closed, opens with lease, closes on command, and blocks private networks")
+    func enforcesEgressGateAndPrivateBlock() async throws {
+        let origins = try Origins()
+        defer { origins.stop() }
+        let upstream = try UpstreamHTTPStub(credentials: nil, route: origins.route)
+        defer { upstream.stop() }
+        let hop = try #require(try ProxyEndpoint.parse("http://127.0.0.1:\(upstream.port)"))
+        let relay = try ProxyRelay(chain: [hop], connectTimeout: 5,
+                                   initialGateOpen: false, initialGateReason: "等待验证",
+                                   blockPrivateNetworks: true)
+        let port = try await relay.start()
+        defer { relay.stop() }
+
+        // Gate closed -> 503 and upstream is never contacted.
+        let blocked = try #require(await RelayClient.tunnel(port, to: "echo.test:7", payload: Data()))
+        #expect(blocked.status == 503 && blocked.text.contains("等待验证"))
+        #expect(upstream.requests.isEmpty)
+
+        // Open gate -> public hostname passes, private/loopback IP is still blocked with 403.
+        relay.openGate(lease: 60)
+        let ok = try #require(await RelayClient.tunnel(port, to: "echo.test:7", payload: Data("live".utf8)))
+        #expect(ok.status == 200 && ok.text == "echo:live")
+
+        let priv = try #require(await RelayClient.tunnel(port, to: "127.0.0.1:7", payload: Data()))
+        #expect(priv.status == 403)
+        let metadata = try #require(await RelayClient.tunnel(port, to: "169.254.169.254:80", payload: Data()))
+        #expect(metadata.status == 403)
+
+        // Close gate -> immediately refuses new connections with 503.
+        relay.closeGate(reason: "IP 已变化")
+        let tripped = try #require(await RelayClient.tunnel(port, to: "echo.test:7", payload: Data()))
+        #expect(tripped.status == 503 && tripped.text.contains("IP 已变化"))
+    }
 }

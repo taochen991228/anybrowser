@@ -794,8 +794,8 @@ extension AutomationHTTP {
         if let proxy = patch["proxy"] as? String, proxy == redacted.proxy {
             patch["proxy"] = nil
         }
-        if let transit = patch["transitProxy"] as? String, transit == redacted.transitProxy {
-            patch["transitProxy"] = nil
+        if let transits = patch["transitProxies"] as? [String], transits == redacted.transitProxies {
+            patch["transitProxies"] = nil
         }
         var updated = try merged(patch, into: profile)
         updated.id = id

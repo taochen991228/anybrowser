@@ -125,41 +125,96 @@ struct ProxyTests {
     @Test("Proxy chains validate, route through relay, and redact transit credentials")
     func validatesAndRedactsProxyChains() throws {
         let chain = try #require(try ProxyChain.parse(proxy: "socks5://exit:p2@1.2.3.4:1080",
-                                                      transitProxy: "http://hop1:p1@127.0.0.1:7890"))
+                                                      transitProxies: ["http://hop1:p1@127.0.0.1:7890"]))
         #expect(chain.isChained && chain.needsRelay)
         #expect(chain.first.server == "http://127.0.0.1:7890")
         #expect(chain.exit.server == "socks5://1.2.3.4:1080")
         #expect(chain.summary == "http://127.0.0.1:7890 → socks5://1.2.3.4:1080")
         #expect(try ProxyChain.parse(spec: chain.key) == chain)
 
+        // Multi-hop (3 hops) and duplicate node rejection.
+        let threeHop = try #require(try ProxyChain.parse(proxy: "socks5://3.3.3.3:1080",
+                                                         transitProxies: ["127.0.0.1:7890", "socks5://2.2.2.2:1080"]))
+        #expect(threeHop.hops.count == 3)
+        #expect(throws: ProfileError.self) {
+            try ProxyChain.parse(proxy: "127.0.0.1:7890", transitProxies: ["127.0.0.1:7890"])
+        }
+
         // Transit without an exit proxy is refused.
         #expect(throws: ProfileError.self) {
-            try ProxyChain.parse(proxy: "", transitProxy: "127.0.0.1:7890")
+            try ProxyChain.parse(proxy: "", transitProxies: ["127.0.0.1:7890"])
         }
         // HTTPS as second hop is refused for now.
         #expect(throws: ProfileError.self) {
-            try ProxyChain.parse(proxy: "https://exit.example:443", transitProxy: "127.0.0.1:7890")
+            try ProxyChain.parse(proxy: "https://exit.example:443", transitProxies: ["127.0.0.1:7890"])
         }
 
         // Chained profiles always route via local relay even without credentials.
         let directory = URL(fileURLWithPath: "/tmp/proxy/chain")
         let profile = try BrowserProfile(name: "Chain", port: 9222, fingerprint: FingerprintSettings(seed: 7),
-                                         proxy: "socks5://1.2.3.4:1080", transitProxy: "127.0.0.1:7890").validated()
+                                         proxy: "socks5://1.2.3.4:1080", transitProxies: ["127.0.0.1:7890"]).validated()
         let args = profile.launchArguments(userDataDirectory: directory, relayPort: 54321)
         #expect(args.contains("--proxy-server=http://127.0.0.1:54321"))
         #expect(args.contains("--webrtc-ip-handling-policy=disable_non_proxied_udp"))
 
         // Password-free export strips credentials from both exit and transit proxies.
         let secretProfile = BrowserProfile(name: "SecretChain", port: 9223, fingerprint: FingerprintSettings(seed: 8),
-                                           proxy: "socks5://u2:p2@1.2.3.4:1080", transitProxy: "http://u1:p1@127.0.0.1:7890")
+                                           proxy: "socks5://u2:p2@1.2.3.4:1080",
+                                           transitProxies: ["http://u1:p1@127.0.0.1:7890"])
         let redacted = ProfileLibrary.withoutSecrets(secretProfile)
         #expect(redacted.proxy == "socks5://1.2.3.4:1080")
-        #expect(redacted.transitProxy == "http://127.0.0.1:7890")
+        #expect(redacted.transitProxies == ["http://127.0.0.1:7890"])
 
-        // Changing transitProxy changes ProfileExitRecord.key so cached exits never bleed across routes.
+        // Changing transitProxies changes ProfileExitRecord.key so cached exits never bleed across routes.
         let singleKey = try #require(ProfileExitRecord.key(for: "socks5://1.2.3.4:1080"))
         let chainedKey = try #require(ProfileExitRecord.key(for: profile.proxySpec))
         #expect(singleKey != chainedKey)
+    }
+
+    @Test("ExitGuard enforces exact static IP, blocks mainland China, and blocks private networks")
+    func evaluatesExitGuardAndPrivateNetworks() {
+        let settings = ProxyGuardSettings(enabled: true, pinnedIP: "23.249.17.33", blockMainlandChina: true)
+        let exact = ProxyExit(ip: "23.249.17.33", countryCode: "JP", timeZone: "Asia/Tokyo")
+        #expect(ExitGuard.evaluate(exact, against: settings) == .allowed)
+
+        // Even a single-digit change in the same country must trip.
+        let oneDigitOff = ProxyExit(ip: "23.249.17.34", countryCode: "JP", timeZone: "Asia/Tokyo")
+        if case .blocked(_, let violation) = ExitGuard.evaluate(oneDigitOff, against: settings) {
+            #expect(violation)
+        } else {
+            Issue.record("Expected static IP drift to be blocked")
+        }
+
+        // Country change must trip.
+        let taiwan = ProxyExit(ip: "1.2.3.4", countryCode: "TW", timeZone: "Asia/Taipei")
+        if case .blocked(_, let violation) = ExitGuard.evaluate(taiwan, against: settings) {
+            #expect(violation)
+        } else {
+            Issue.record("Expected country change to be blocked")
+        }
+
+        // Mainland China is blocked even when unbound.
+        let unbound = ProxyGuardSettings(enabled: true, pinnedIP: "", blockMainlandChina: true)
+        let cn = ProxyExit(ip: "114.114.114.114", countryCode: "CN", timeZone: "Asia/Shanghai")
+        if case .blocked(_, let violation) = ExitGuard.evaluate(cn, against: unbound) {
+            #expect(violation)
+        } else {
+            Issue.record("Expected mainland China exit to be blocked")
+        }
+        // First non-CN exit triggers initial bind.
+        #expect(ExitGuard.evaluate(exact, against: unbound) == .bindInitial(exact))
+
+        // Private / loopback / metadata address blocking.
+        #expect(PrivateAddressGuard.isBlocked(host: "127.0.0.1"))
+        #expect(PrivateAddressGuard.isBlocked(host: "localhost"))
+        #expect(PrivateAddressGuard.isBlocked(host: "192.168.1.1"))
+        #expect(PrivateAddressGuard.isBlocked(host: "10.0.0.1"))
+        #expect(PrivateAddressGuard.isBlocked(host: "169.254.169.254"))
+        #expect(PrivateAddressGuard.isBlocked(host: "100.64.0.1"))
+        #expect(PrivateAddressGuard.isBlocked(host: "[::1]"))
+        #expect(PrivateAddressGuard.isBlocked(host: "::ffff:127.0.0.1"))
+        #expect(!PrivateAddressGuard.isBlocked(host: "23.249.17.33"))
+        #expect(!PrivateAddressGuard.isBlocked(host: "claude.ai"))
     }
 
     @Test("The sign-in extension of AnyBrowser 0.4 is deleted, and nothing else in its place")

@@ -47,12 +47,20 @@ public final class ProxyRelay: @unchecked Sendable {
         }
     }
 
+    /// Whether the relay currently permits outbound requests.
+    public enum GateState: Equatable, Sendable {
+        case open(until: Date?)
+        case closed(reason: String)
+    }
+
     /// Ordered proxy hops from first hop (dialed directly) to final exit proxy.
     public let chain: [ProxyEndpoint]
     /// The exit proxy (final hop in `chain`).
     public var upstream: ProxyEndpoint { chain[chain.count - 1] }
     /// How long the upstream chain may take to open a tunnel or answer a forwarded request's headers.
     public let connectTimeout: TimeInterval
+    /// When true, blocks requests targeting loopback, private LAN, link-local and reserved addresses.
+    public let blockPrivateNetworks: Bool
     /// Called on a relay queue for every failed connection, with the destination it was for.
     public var failureHandler: (@Sendable (Failure, String) -> Void)?
 
@@ -64,6 +72,9 @@ public final class ProxyRelay: @unchecked Sendable {
     private var boundPort: Int?
     private var sessions: [ObjectIdentifier: Session] = [:]
     private var latestFailure: Failure?
+    private var latestFailedHop: Int?
+    private var gateState: GateState
+    private var leaseTimer: DispatchWorkItem?
     private let listenerQueue = DispatchQueue(label: "anybrowser.relay.listener")
 
     static let maximumHead = 65_536
@@ -75,7 +86,9 @@ public final class ProxyRelay: @unchecked Sendable {
 
     /// A single proxy or a multi-hop chain (`chain.first` is dialed directly; subsequent hops must
     /// be http or socks5 and are tunnelled through the previous hop).
-    public init(chain: [ProxyEndpoint], connectTimeout: TimeInterval = 15) throws {
+    public init(chain: [ProxyEndpoint], connectTimeout: TimeInterval = 15,
+                initialGateOpen: Bool = true, initialGateReason: String = "等待出口 IP 验证",
+                blockPrivateNetworks: Bool = false) throws {
         guard !chain.isEmpty else {
             throw ProfileError.invalid("代理链不能为空。")
         }
@@ -94,9 +107,12 @@ public final class ProxyRelay: @unchecked Sendable {
         }
         self.chain = chain
         self.connectTimeout = connectTimeout
+        self.blockPrivateNetworks = blockPrivateNetworks
+        self.gateState = initialGateOpen ? .open(until: nil) : .closed(reason: initialGateReason)
     }
 
     deinit {
+        leaseTimer?.cancel()
         listener?.cancel()
     }
 
@@ -108,6 +124,87 @@ public final class ProxyRelay: @unchecked Sendable {
 
     /// The most recent failure, if any connection has failed.
     public var lastFailure: Failure? { locked { latestFailure } }
+
+    /// Zero-based index of the hop that produced `lastFailure`, if known.
+    public var lastFailedHop: Int? { locked { latestFailedHop } }
+
+    /// Current gate state (accounting for lease expiration).
+    public var currentGateState: GateState {
+        locked {
+            if case .open(let until?) = gateState, Date() >= until {
+                return .closed(reason: "出口巡检租约已到期，已自动熔断")
+            }
+            return gateState
+        }
+    }
+
+    /// Opens the egress gate for `lease` seconds (or indefinitely when nil). When the lease expires
+    /// without renewal, the gate automatically closes and terminates all active sessions.
+    public func openGate(lease: TimeInterval? = nil) {
+        locked {
+            leaseTimer?.cancel()
+            leaseTimer = nil
+            if let lease, lease > 0 {
+                let deadline = Date().addingTimeInterval(lease)
+                gateState = .open(until: deadline)
+                let timer = DispatchWorkItem { [weak self] in
+                    self?.expireGateIfDue(expectedDeadline: deadline)
+                }
+                leaseTimer = timer
+                listenerQueue.asyncAfter(deadline: .now() + lease, execute: timer)
+            } else {
+                gateState = .open(until: nil)
+            }
+        }
+    }
+
+    /// Immediately closes the egress gate and forcefully terminates every active session.
+    public func closeGate(reason: String) {
+        let open: [Session] = locked {
+            leaseTimer?.cancel()
+            leaseTimer = nil
+            gateState = .closed(reason: reason.isEmpty ? "外网已熔断" : reason)
+            let active = Array(sessions.values)
+            sessions = [:]
+            return active
+        }
+        for session in open { session.queue.async { session.close() } }
+    }
+
+    private func expireGateIfDue(expectedDeadline: Date) {
+        let open: [Session] = locked {
+            guard case .open(let until?) = gateState, until <= expectedDeadline, Date() >= until else {
+                return []
+            }
+            leaseTimer = nil
+            gateState = .closed(reason: "出口巡检租约已到期，已自动熔断")
+            let active = Array(sessions.values)
+            sessions = [:]
+            return active
+        }
+        for session in open { session.queue.async { session.close() } }
+    }
+
+    /// Non-nil reason when outbound traffic is currently blocked by the egress gate.
+    fileprivate func gateRejection() -> String? {
+        locked {
+            switch gateState {
+            case .closed(let reason):
+                return reason
+            case .open(let until?):
+                if Date() >= until {
+                    leaseTimer?.cancel()
+                    leaseTimer = nil
+                    let reason = "出口巡检租约已到期，已自动熔断"
+                    gateState = .closed(reason: reason)
+                    return reason
+                }
+                return nil
+            case .open(nil):
+                return nil
+            }
+        }
+    }
 
     /// Connections currently open from the browser.
     var openSessions: Int { locked { sessions.count } }
@@ -193,8 +290,11 @@ public final class ProxyRelay: @unchecked Sendable {
         locked { _ = sessions.removeValue(forKey: ObjectIdentifier(session)) }
     }
 
-    fileprivate func report(_ failure: Failure, target: String) {
-        locked { latestFailure = failure }
+    fileprivate func report(_ failure: Failure, hopIndex: Int?, target: String) {
+        locked {
+            latestFailure = failure
+            latestFailedHop = hopIndex
+        }
         failureHandler?(failure, target)
     }
 
@@ -223,6 +323,7 @@ private final class Session {
     private var clientEnded = false
     private var upstreamEnded = false
     private var target = ""
+    private var currentHopIndex = 0
     private var timer: DispatchWorkItem?
     private var openDirections = 2
     private var tunnelled = false
@@ -291,9 +392,11 @@ private final class Session {
             lines.dropFirst().filter { !dropping.contains($0.prefix { $0 != ":" }.lowercased()) }
         }
         let request: Request
+        let destinationHost: String
         if start[0].uppercased() == "CONNECT" {
             guard let authority = Self.authority(start[1]) else { return respond(400, "CONNECT 的目标地址无效。") }
             target = start[1]
+            destinationHost = authority.host
             request = .connect(host: authority.host, port: authority.port, headers: headers(["proxy-authorization"]))
         } else {
             guard start[1].lowercased().hasPrefix("http://") else {
@@ -305,6 +408,7 @@ private final class Session {
                 return respond(400, "请求的网址无效。")
             }
             target = start[1]
+            destinationHost = authority.host
             // Each forwarded request goes out on its own connection, so it always carries the sign-in.
             let forwarded = headers(["proxy-authorization", "proxy-connection", "connection", "keep-alive"])
                 + ["Connection: close"]
@@ -312,6 +416,12 @@ private final class Session {
             let origin = path.isEmpty ? "/" : path.hasPrefix("?") ? "/" + path : String(path)
             request = .forward(host: authority.host, port: authority.port,
                                head: ["\(start[0]) \(relay.upstream.scheme == "socks5" ? origin : start[1]) \(start[2])"] + forwarded)
+        }
+        if let reason = relay.gateRejection() {
+            return respond(503, "外网已熔断：\(reason)")
+        }
+        if relay.blockPrivateNetworks, PrivateAddressGuard.isBlocked(host: destinationHost) {
+            return respond(403, "已拦截对本机或局域网地址 \(destinationHost) 的访问。")
         }
         connectUpstream(for: request)
     }
@@ -389,7 +499,14 @@ private final class Session {
     /// Walks each hop in `relay.chain`: intermediate hops open a raw tunnel to the next hop, and
     /// the final hop carries the browser's actual request. Any hop failing aborts the connection
     /// without ever falling back to a direct or shorter path.
+    private func hopTag(_ index: Int) -> String {
+        guard relay.chain.count > 1, relay.chain.indices.contains(index) else { return "" }
+        let role = index == relay.chain.count - 1 ? "最终出口" : "中转"
+        return "第 \(index + 1) 跳（\(role) \(relay.chain[index].server)）"
+    }
+
     private func handshake(hopIndex: Int, for request: Request) {
+        currentHopIndex = hopIndex
         let hop = relay.chain[hopIndex]
         if hopIndex < relay.chain.count - 1 {
             let next = relay.chain[hopIndex + 1]
@@ -674,13 +791,26 @@ private final class Session {
         timer?.cancel()
         // Once the browser has bytes from the upstream, an error status would corrupt them.
         guard !tunnelled else { return close() }
-        relay.report(failure, target: target)
-        respond(failure.status, failure.message)
+        let prefix = hopTag(currentHopIndex)
+        let attributed: ProxyRelay.Failure
+        if prefix.isEmpty {
+            attributed = failure
+        } else {
+            switch failure {
+            case .unreachable(let detail): attributed = .unreachable("\(prefix)：\(detail)")
+            case .refused(let detail): attributed = .refused("\(prefix)：\(detail)")
+            default: attributed = failure
+            }
+        }
+        relay.report(attributed, hopIndex: currentHopIndex, target: target)
+        let detail = prefix.isEmpty ? failure.message : "\(prefix)：\(failure.message)"
+        respond(attributed.status, detail)
     }
 
     private func respond(_ status: Int, _ message: String) {
-        let reasons = [400: "Bad Request", 407: "Proxy Authentication Required", 431: "Request Header Fields Too Large",
-                       502: "Bad Gateway", 504: "Gateway Timeout"]
+        let reasons = [400: "Bad Request", 403: "Forbidden", 407: "Proxy Authentication Required",
+                       431: "Request Header Fields Too Large", 502: "Bad Gateway",
+                       503: "Service Unavailable", 504: "Gateway Timeout"]
         let body = Data((message + "\n").utf8)
         var response = Data("""
             HTTP/1.1 \(status) \(reasons[status] ?? "Error")\r

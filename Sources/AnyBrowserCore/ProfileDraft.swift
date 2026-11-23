@@ -117,7 +117,9 @@ extension ProfileDraft {
             return profile.fingerprint == other.profile.fingerprint && seedText == other.seedText
                 && cpuText == other.cpuText && resetsSiteData == other.resetsSiteData
                 && profile.deviceIdentity == other.profile.deviceIdentity
-        case .proxy: return profile.proxy == other.profile.proxy && profile.transitProxy == other.profile.transitProxy
+        case .proxy:
+            return profile.proxy == other.profile.proxy && profile.transitProxies == other.profile.transitProxies
+                && profile.proxyGuard == other.profile.proxyGuard
         case .group: return profile.group == other.profile.group
         case .notes: return profile.notes == other.profile.notes
         case .passkeyBox: return profile.passkeyBox == other.profile.passkeyBox
@@ -139,7 +141,8 @@ extension ProfileDraft {
             resetsSiteData = other.resetsSiteData
         case .proxy:
             profile.proxy = other.profile.proxy
-            profile.transitProxy = other.profile.transitProxy
+            profile.transitProxies = other.profile.transitProxies
+            profile.proxyGuard = other.profile.proxyGuard
         case .group: profile.group = other.profile.group
         case .notes: profile.notes = other.profile.notes
         case .passkeyBox: profile.passkeyBox = other.profile.passkeyBox

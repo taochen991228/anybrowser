@@ -42,6 +42,9 @@ struct Configuration: Decodable {
     var chain: [String]?
     var connectTimeout: TimeInterval?
     var relaunchGrace: TimeInterval?
+    var gateClosed: Bool?
+    var gateReason: String?
+    var blockPrivateNetworks: Bool?
 }
 
 let usage = "用法：AnyBrowserRelay --config <文件|-> --port-file <文件> [--watch-pid <pid>] [--follow <资料目录>]"
@@ -121,7 +124,10 @@ guard relaunchGrace.isFinite, (0...300).contains(relaunchGrace) else { fail(.con
 let followed = options["--follow"].map { URL(fileURLWithPath: $0, isDirectory: true) }
 let relay: ProxyRelay
 do {
-    relay = try ProxyRelay(chain: hops, connectTimeout: timeout)
+    relay = try ProxyRelay(chain: hops, connectTimeout: timeout,
+                           initialGateOpen: !(configuration.gateClosed ?? false),
+                           initialGateReason: configuration.gateReason ?? "等待出口 IP 验证",
+                           blockPrivateNetworks: configuration.blockPrivateNetworks ?? false)
 } catch {
     fail(.config, error.localizedDescription)
 }
@@ -225,12 +231,19 @@ Task {
         if let initialPID { watch(initialPID) }
         Thread.detachNewThread {
             while let line = readLine() {
-                let words = line.split(separator: " ")
-                guard words.count == 2, words[0] == "watch", let pid = pid_t(words[1]), pid > 0 else {
+                let words = line.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
+                if words.count == 2, words[0] == "watch", let pid = pid_t(words[1]), pid > 0 {
+                    DispatchQueue.main.async { watch(pid) }
+                } else if words.count >= 2, words[0] == "gate", words[1] == "open" {
+                    let lease = words.count == 3 ? TimeInterval(words[2]) : nil
+                    let validLease = lease.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+                    DispatchQueue.main.async { relay.openGate(lease: validLease) }
+                } else if words.count >= 2, words[0] == "gate", words[1] == "close" {
+                    let reason = words.count == 3 ? String(words[2]) : "外网已熔断"
+                    DispatchQueue.main.async { relay.closeGate(reason: reason) }
+                } else {
                     log("无法识别的命令：\(line.prefix(80))")
-                    continue
                 }
-                DispatchQueue.main.async { watch(pid) }
             }
         }
     }
