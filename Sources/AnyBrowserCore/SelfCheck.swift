@@ -197,7 +197,18 @@ public enum SelfCheck {
         defer { page.stop() }
         let client = try DevToolsClient(endpoint: endpoint, timeout: 20)
         defer { client.close() }
-        let created = try await client.send("Target.createTarget", ["url": page.url.absoluteString, "background": true])
+        // Prefer a hidden WebContents target (Chromium 133+) so self-check never flashes a tab in
+        // the user's browser window; fall back to a background tab only if the engine rejects it.
+        let created: [String: Any]
+        if let hidden = try? await client.send("Target.createTarget", [
+            "url": page.url.absoluteString, "hidden": true,
+        ]), hidden["targetId"] is String {
+            created = hidden
+        } else {
+            created = try await client.send("Target.createTarget", [
+                "url": page.url.absoluteString, "background": true,
+            ])
+        }
         guard let target = created["targetId"] as? String else {
             throw ProfileError.invalid("浏览器没有打开自检标签。")
         }

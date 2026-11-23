@@ -635,6 +635,9 @@ struct ProxyCard: View {
                             .font(.system(size: 12))
                             .foregroundColor(WorkbenchPalette.muted)
                     }
+                    if let latencyBadge = latencyView(exit) {
+                        latencyBadge
+                    }
                 }
                 .textSelection(.enabled)
                 if case .blocked(let reason, _) = decision {
@@ -714,6 +717,51 @@ struct ProxyCard: View {
         let formatter = RelativeDateTimeFormatter()
         formatter.locale = Locale(identifier: "zh_CN")
         return formatter.localizedString(for: date, relativeTo: Date())
+    }
+
+    private func latencyView(_ exit: ProxyExit) -> AnyView? {
+        if let hops = exit.hopLatencies, hops.count > 1 {
+            let totalTip = exit.totalLatencyMs.map { "端到端总耗时 \($0)ms" } ?? ""
+            return AnyView(
+                HStack(spacing: 4) {
+                    ForEach(Array(hops.enumerated()), id: \.offset) { index, hop in
+                        if index > 0 {
+                            Text("→")
+                                .font(.system(size: 10))
+                                .foregroundColor(WorkbenchPalette.muted)
+                        }
+                        let role = hop.isExit ? "出口" : (hops.count > 2 ? "中转\(index + 1)" : "中转")
+                        Text(verbatim: "\(role) \(hop.milliseconds)ms")
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .foregroundColor(latencyColor(hop.milliseconds))
+                    }
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(WorkbenchPalette.field, in: Capsule())
+                .overlay { Capsule().strokeBorder(WorkbenchPalette.rule, lineWidth: 1) }
+                .help((hops.map { "\($0.server)：\($0.milliseconds)ms" } + [totalTip].filter { !$0.isEmpty })
+                    .joined(separator: " · "))
+            )
+        }
+        if let total = exit.totalLatencyMs {
+            return AnyView(
+                Text(verbatim: "\(total)ms")
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundColor(latencyColor(total))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(WorkbenchPalette.field, in: Capsule())
+                    .overlay { Capsule().strokeBorder(WorkbenchPalette.rule, lineWidth: 1) }
+            )
+        }
+        return nil
+    }
+
+    private func latencyColor(_ ms: Int) -> Color {
+        if ms < 350 { return WorkbenchPalette.green }
+        if ms < 900 { return WorkbenchPalette.amber }
+        return WorkbenchPalette.danger
     }
 
     private func summary(_ exit: ProxyExit) -> String {

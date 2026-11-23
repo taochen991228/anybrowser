@@ -479,6 +479,19 @@ public struct ProxyChain: Equatable, Sendable {
     }
 }
 
+/// Measured handshake/tunnel latency for one hop in a proxy chain.
+public struct ProxyHopLatency: Codable, Equatable, Sendable {
+    public var server: String
+    public var milliseconds: Int
+    public var isExit: Bool
+
+    public init(server: String, milliseconds: Int, isExit: Bool) {
+        self.server = server
+        self.milliseconds = milliseconds
+        self.isExit = isExit
+    }
+}
+
 /// Where a Profile's traffic leaves for the internet, as reported by an IP lookup service.
 public struct ProxyExit: Codable, Equatable, Sendable {
     public var ip: String
@@ -490,15 +503,22 @@ public struct ProxyExit: Codable, Equatable, Sendable {
     public var timeZone: String
     /// BCP 47 language tags, most common first; may be empty.
     public var languages: [String]
+    /// Per-hop handshake latencies measured during exit lookup (in traffic order).
+    public var hopLatencies: [ProxyHopLatency]?
+    /// Total end-to-end exit lookup latency in milliseconds.
+    public var totalLatencyMs: Int?
 
     public init(ip: String, countryCode: String = "", region: String = "", city: String = "",
-                timeZone: String = "", languages: [String] = []) {
+                timeZone: String = "", languages: [String] = [],
+                hopLatencies: [ProxyHopLatency]? = nil, totalLatencyMs: Int? = nil) {
         self.ip = ip
         self.countryCode = countryCode
         self.region = region
         self.city = city
         self.timeZone = timeZone
         self.languages = languages
+        self.hopLatencies = hopLatencies
+        self.totalLatencyMs = totalLatencyMs
     }
 
     /// Matches a fingerprint's time zone and language to this exit, keeping what it does not know.

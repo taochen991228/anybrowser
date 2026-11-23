@@ -74,6 +74,7 @@ public final class ProxyRelay: @unchecked Sendable {
     private var latestFailure: Failure?
     private var latestFailureDetail: String?
     private var latestFailedHop: Int?
+    private var latestHopTimings: [Int] = []
     private var gateState: GateState
     private var leaseTimer: DispatchWorkItem?
     private let listenerQueue = DispatchQueue(label: "anybrowser.relay.listener")
@@ -131,6 +132,9 @@ public final class ProxyRelay: @unchecked Sendable {
 
     /// Zero-based index of the hop that produced `lastFailure`, if known.
     public var lastFailedHop: Int? { locked { latestFailedHop } }
+
+    /// Measured per-hop handshake/tunnel latencies (in milliseconds) for the most recent session.
+    public var lastHopTimingsMs: [Int] { locked { latestHopTimings } }
 
     /// Current gate state (accounting for lease expiration).
     public var currentGateState: GateState {
@@ -303,6 +307,23 @@ public final class ProxyRelay: @unchecked Sendable {
         failureHandler?(failure, target)
     }
 
+    fileprivate func recordHopTiming(hopIndex: Int, milliseconds: Int) {
+        locked {
+            if hopIndex == 0 {
+                latestHopTimings = [milliseconds]
+            } else {
+                while latestHopTimings.count < hopIndex {
+                    latestHopTimings.append(0)
+                }
+                if latestHopTimings.count == hopIndex {
+                    latestHopTimings.append(milliseconds)
+                } else {
+                    latestHopTimings[hopIndex] = milliseconds
+                }
+            }
+        }
+    }
+
     private func locked<T>(_ body: () throws -> T) rethrows -> T {
         lock.lock()
         defer { lock.unlock() }
@@ -329,6 +350,7 @@ private final class Session {
     private var upstreamEnded = false
     private var target = ""
     private var currentHopIndex = 0
+    private var hopStartedAt: UInt64 = 0
     private var timer: DispatchWorkItem?
     private var openDirections = 2
     private var tunnelled = false
@@ -475,6 +497,7 @@ private final class Session {
         let connection = NWConnection(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: UInt16(endpoint.port))!,
                                       using: parameters)
         upstream = connection
+        hopStartedAt = DispatchTime.now().uptimeNanoseconds
         let timer = DispatchWorkItem { [self] in fail(.timedOut) }
         self.timer = timer
         queue.asyncAfter(deadline: .now() + relay.connectTimeout, execute: timer)
@@ -510,13 +533,28 @@ private final class Session {
         return "第 \(index + 1) 跳（\(role) \(relay.chain[index].server)）"
     }
 
+    private func finishCurrentHopTiming() {
+        let now = DispatchTime.now().uptimeNanoseconds
+        if hopStartedAt > 0, now >= hopStartedAt {
+            let ms = max(1, Int((now - hopStartedAt) / 1_000_000))
+            relay.recordHopTiming(hopIndex: currentHopIndex, milliseconds: ms)
+        }
+        hopStartedAt = now
+    }
+
     private func handshake(hopIndex: Int, for request: Request) {
         currentHopIndex = hopIndex
+        if hopIndex > 0 {
+            hopStartedAt = DispatchTime.now().uptimeNanoseconds
+        }
         let hop = relay.chain[hopIndex]
         if hopIndex < relay.chain.count - 1 {
             let next = relay.chain[hopIndex + 1]
             let nextHost = next.host.hasPrefix("[") ? String(next.host.dropFirst().dropLast()) : next.host
-            let advance: () -> Void = { [self] in handshake(hopIndex: hopIndex + 1, for: request) }
+            let advance: () -> Void = { [self] in
+                finishCurrentHopTiming()
+                handshake(hopIndex: hopIndex + 1, for: request)
+            }
             if hop.scheme == "socks5" {
                 greetSOCKS(through: hop, targetHost: nextHost, targetPort: next.port, then: advance)
             } else {
@@ -530,6 +568,7 @@ private final class Session {
             case let .connect(name, number, _), let .forward(name, number, _): (host, port) = (name, number)
             }
             greetSOCKS(through: hop, targetHost: host, targetPort: port) { [self] in
+                finishCurrentHopTiming()
                 switch request {
                 case .connect:
                     established(reply: true)
@@ -624,11 +663,13 @@ private final class Session {
             }
             switch request {
             case .connect where (200..<300).contains(code):
+                finishCurrentHopTiming()
                 upstreamBuffer = Data(upstreamBuffer[end.upperBound...])
                 established(reply: true)
             case .connect:
                 fail(.refused("HTTP \(code)"))
             case .forward:
+                finishCurrentHopTiming()
                 // The upstream's own answer, error pages included, goes to the browser unchanged.
                 established(reply: false, alreadyPumpingClient: true)
             }

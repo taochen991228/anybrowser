@@ -140,8 +140,24 @@ public enum ProxyProbe {
         defer { session.finishTasksAndInvalidate() }
         var reasons: [String] = []
         for service in services {
+            let startedAt = DispatchTime.now().uptimeNanoseconds
             do {
-                let exit = try await lookup(service, through: chain?.exit, in: session)
+                var exit = try await lookup(service, through: chain?.exit, in: session)
+                let totalMs = max(1, Int((DispatchTime.now().uptimeNanoseconds - startedAt) / 1_000_000))
+                exit.totalLatencyMs = totalMs
+                if let chain {
+                    let timings = relay?.lastHopTimingsMs ?? []
+                    if !timings.isEmpty {
+                        exit.hopLatencies = chain.hops.enumerated().compactMap { index, hop in
+                            guard index < timings.count else { return nil }
+                            return ProxyHopLatency(server: hop.server, milliseconds: timings[index],
+                                                   isExit: index == chain.hops.count - 1)
+                        }
+                    } else {
+                        exit.hopLatencies = [ProxyHopLatency(server: chain.exit.server,
+                                                             milliseconds: totalMs, isExit: true)]
+                    }
+                }
                 exitCache.store(exit, forKey: chain?.key ?? "")
                 return exit
             } catch let failure as LookupFailure {
