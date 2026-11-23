@@ -50,6 +50,13 @@ struct ProxyCard: View {
             actionRow
             result
             sharedExit
+            Divider()
+            CommunityDiagnosticsSection(
+                profileID: draft.profile.id,
+                guardEnabled: draft.profile.proxyGuard.enabled,
+                hasProxy: hasProxyAddress,
+                workbench: workbench
+            )
         }
         .onChange(of: draft.profile.proxySpec) { center.proxyChanged(draft.profile.id, to: $0) }
     }

@@ -406,6 +406,30 @@ extension LaunchCoordinator: AutomationBackend {
         await runtime.devToolsEndpoint(for: id)
     }
 
+    /// Opens URLs directly in the running Profile's browser and brings its window to the front.
+    /// Refuses when the Profile is stopped or its egress gate is closed/paused/tripped.
+    public func openPages(_ urls: [String], in id: UUID) async throws {
+        guard state(for: id).isRunning else {
+            throw ProfileError.invalid("请先启动此 Profile 的浏览器，再打开检测页面。")
+        }
+        if let saved = profile(id),
+           saved.proxyGuard.enabled,
+           !saved.proxy.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            switch gateStatus(for: id) {
+            case .open, .unprotected:
+                break
+            case .checking:
+                throw ProfileError.invalid("正在验证出口 IP，请等待验证放行后再打开。")
+            case .paused:
+                throw ProfileError.invalid("当前 Profile 外网已暂停，请先点击「复检并恢复」。")
+            case .tripped(let reason, _, _, _):
+                throw ProfileError.invalid("当前 Profile 已触发熔断（\(reason)），外网处于阻断状态。")
+            }
+        }
+        try await runtime.openPages(urls, in: id)
+        _ = activate(id)
+    }
+
     public func refresh(_ id: UUID) async {
         guard let profile = profile(id) else { return }
         await runtime.refresh([profile])

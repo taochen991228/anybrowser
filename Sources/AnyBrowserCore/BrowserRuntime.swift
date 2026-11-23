@@ -629,6 +629,25 @@ public final class BrowserRuntime: ObservableObject {
         return await verifiedEndpoint(receipt, directory: directory)
     }
 
+    /// Opens one or more `http://` / `https://` URLs as new tabs inside the Profile's own running
+    /// browser via DevTools Protocol (never the host system browser).
+    public func openPages(_ urls: [String], in id: UUID) async throws {
+        let valid = urls.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter {
+            $0.lowercased().hasPrefix("http://") || $0.lowercased().hasPrefix("https://")
+        }
+        guard !valid.isEmpty else {
+            throw BrowserRuntimeError.message("没有可打开的 http:// 或 https:// 网址。")
+        }
+        guard let endpoint = await devToolsEndpoint(for: id) else {
+            throw BrowserRuntimeError.message("无法连接此 Profile 的浏览器，请先启动浏览器并等待调试端口就绪。")
+        }
+        let client = try DevToolsClient(endpoint: endpoint, timeout: 10)
+        defer { client.close() }
+        for (index, url) in valid.enumerated() {
+            _ = try await client.send("Target.createTarget", ["url": url, "background": index > 0])
+        }
+    }
+
     /// The Profile's running browser: the one its receipt names, or else the one holding the data
     /// directory's SingletonLock once it passes every ownership check.
     private func runningBrowser(_ directory: URL, receipt: Receipt?,

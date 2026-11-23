@@ -13,11 +13,23 @@ struct SelfCheckSheet: View {
         workbench.selfCheck.flatMap { $0.id == opened.id ? $0 : nil } ?? opened
     }
 
+    private var savedProfile: BrowserProfile? {
+        workbench.profiles.first { $0.id == run.id }
+    }
+
     var body: some View {
         WorkbenchSheet(title: "自检：\(run.name)",
                        caption: "在这个 Profile 的浏览器里打开一个本机回环页面（127.0.0.1），读取网页能看到的值后关闭，再与已保存的配置逐项比对。不访问任何外部网站。",
                        width: 640) {
             content
+            Divider()
+            CommunityDiagnosticsSection(
+                profileID: run.id,
+                guardEnabled: savedProfile?.proxyGuard.enabled ?? false,
+                hasProxy: !(savedProfile?.proxy.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
+                compact: true,
+                workbench: workbench
+            )
             HStack(spacing: 10) {
                 if case .running = run.phase {} else {
                     Button("重新自检") {

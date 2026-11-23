@@ -660,6 +660,39 @@ final class Workbench: ObservableObject {
         }
     }
 
+    /// Whether external diagnostic pages can currently be opened inside this Profile's browser.
+    func canOpenExternalPages(for id: UUID, guardEnabled: Bool, hasProxy: Bool) -> (allowed: Bool, reason: String?) {
+        guard case let .running(_, _, ready) = state(for: id) else {
+            return (false, "启动浏览器后，可点击上方按钮在此 Profile 窗口内打开检测页。")
+        }
+        guard ready else {
+            return (false, "浏览器调试端口尚未就绪，请稍候。")
+        }
+        if guardEnabled && hasProxy {
+            switch gateStatus(for: id) {
+            case .open, .unprotected:
+                return (true, nil)
+            case .checking:
+                return (false, "正在核验出口 IP，放行后可打开检测页。")
+            case .paused:
+                return (false, "当前外网已暂停，请先点击「复检并恢复」再打开检测页。")
+            case .tripped:
+                return (false, "当前出口已触发熔断，外网处于阻断状态，无法打开外部检测页。")
+            }
+        }
+        return (true, nil)
+    }
+
+    /// Opens one or more URLs strictly inside the running Profile's Chromium browser.
+    func openInBrowser(_ urls: [String], for id: UUID) async {
+        guard let coordinator else { return }
+        do {
+            try await coordinator.openPages(urls, in: id)
+        } catch {
+            show(error)
+        }
+    }
+
     var passkeyBoxAccount: PasskeyBoxAccount? { store?.passkeyBoxAccount }
 
     /// Verifies the account with the server, then saves it. Returns an error message on failure.
