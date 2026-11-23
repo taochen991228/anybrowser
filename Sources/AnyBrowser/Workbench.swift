@@ -387,6 +387,7 @@ final class Workbench: ObservableObject {
             // The user may have moved to another Profile while the exit lookup ran.
             guard var current = self.draft, current.profile.id == id else { return }
             current.profile = identity.profile
+            PreferredLanguagePreference.apply(to: &current.profile.fingerprint)
             current.seedText = String(identity.profile.fingerprint.seed)
             current.cpuText = identity.profile.fingerprint.cpuCount.map(String.init) ?? ""
             // A Profile that was never saved has no site data.
@@ -432,14 +433,20 @@ final class Workbench: ObservableObject {
               current.profile.proxy.trimmingCharacters(in: .whitespacesAndNewlines)
                 == proxy.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
         current.profile.fingerprint.apply(hint)
+        PreferredLanguagePreference.apply(to: &current.profile.fingerprint)
         self.draft = current
         // Filled in for a Profile being created: not an edit of the user's.
         if var origin = draftOrigin, !origin.isSaved, origin.id == id {
             origin.draft.profile.fingerprint.apply(hint)
+            PreferredLanguagePreference.apply(to: &origin.draft.profile.fingerprint)
             draftOrigin = origin
         }
         if let country, !country.isEmpty {
-            notice = Notice(text: "已按代理出口（\(country)）填写语言/时区。")
+            if let fixed = PreferredLanguagePreference.activeLanguage {
+                notice = Notice(text: "已按代理出口（\(country)）填写时区，语言保持固定为 \(fixed)。")
+            } else {
+                notice = Notice(text: "已按代理出口（\(country)）填写语言/时区。")
+            }
         }
     }
 
@@ -451,6 +458,9 @@ final class Workbench: ObservableObject {
                 profile.fingerprint.seed = seed
             }
             profile.fingerprint = try store.randomize(profile, fields: fields).fingerprint
+            if fields.contains(.language) {
+                PreferredLanguagePreference.apply(to: &profile.fingerprint)
+            }
             draft.profile = profile
             if fields.contains(.seed) { draft.seedText = String(profile.fingerprint.seed) }
             if fields.contains(.cpuCount) {
@@ -577,6 +587,7 @@ final class Workbench: ObservableObject {
     func consistencyContext(for id: UUID) -> ConsistencyContext {
         var context = coordinator?.consistencyContext(for: id) ?? ConsistencyContext()
         context.engineMajorsBehindStable = engineMajorsBehind
+        context.fixedLanguage = PreferredLanguagePreference.activeLanguage
         return context
     }
 
@@ -736,7 +747,11 @@ final class Workbench: ObservableObject {
             switch destination {
             case .new:
                 if saved != nil { selectionBeforeNew = selectedID }
-                draft = try store.map { try ProfileDraft($0.makeDraft()) }
+                draft = try store.map {
+                    var fresh = try $0.makeDraft()
+                    PreferredLanguagePreference.apply(to: &fresh.fingerprint)
+                    return ProfileDraft(fresh)
+                }
                 alignNewProfileWithProxy()
             case .profile(let id):
                 draft = profiles.first { $0.id == id }.map(ProfileDraft.init)

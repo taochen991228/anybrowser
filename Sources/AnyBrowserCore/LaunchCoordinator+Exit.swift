@@ -7,7 +7,10 @@ import Foundation
 extension LaunchCoordinator {
     /// The facts about other Profiles the editor's consistency hints need for this Profile.
     public func consistencyContext(for id: UUID) -> ConsistencyContext {
-        ConsistencyContext(profilesSharingExit: proxyLibrary.profilesSharingExit(with: id).compactMap { profile($0)?.name })
+        ConsistencyContext(
+            profilesSharingExit: proxyLibrary.profilesSharingExit(with: id).compactMap { profile($0)?.name },
+            fixedLanguage: PreferredLanguagePreference.activeLanguage
+        )
     }
 
     /// The exit last seen for the Profile through its present proxy and when, kept across launches

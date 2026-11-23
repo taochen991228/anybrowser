@@ -5,6 +5,7 @@ import SwiftUI
 struct FingerprintCard: View {
     @Binding var draft: ProfileDraft
     @ObservedObject var workbench: Workbench
+    @ObservedObject private var languageStore = PreferredLanguageStore.shared
 
     @State private var showRandomizer = false
     @State private var showPresets = false
@@ -127,7 +128,7 @@ struct FingerprintCard: View {
                         value: $draft.seedText, identifier: "fingerprint-seed", numeric: true)
             EditorInput("逻辑 CPU", placeholder: "由种子计算",
                         value: $draft.cpuText, identifier: "cpu-count", numeric: true)
-            EditorInput("语言", placeholder: "如 zh-CN",
+            EditorInput("语言", placeholder: languageStore.activeLanguage ?? "如 en-US",
                         value: $draft.profile.fingerprint.language, identifier: "fingerprint-language")
             EditorInput("时区", placeholder: "如 Asia/Shanghai",
                         value: $draft.profile.fingerprint.timeZone, identifier: "fingerprint-time-zone")

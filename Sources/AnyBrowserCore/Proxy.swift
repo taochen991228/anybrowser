@@ -502,8 +502,15 @@ public struct ProxyExit: Codable, Equatable, Sendable {
     }
 
     /// Matches a fingerprint's time zone and language to this exit, keeping what it does not know.
-    public func apply(to fingerprint: inout FingerprintSettings) {
+    /// When `fixedLanguage` is supplied, the time zone still follows the exit IP while the browser
+    /// language is pinned to `fixedLanguage` (e.g. `en-US`).
+    public func apply(to fingerprint: inout FingerprintSettings, fixedLanguage: String? = nil) {
         if !timeZone.isEmpty { fingerprint.timeZone = timeZone }
-        if let language = languages.first { fingerprint.language = language }
+        if let fixed = fixedLanguage?.trimmingCharacters(in: .whitespacesAndNewlines), !fixed.isEmpty {
+            fingerprint.language = fixed
+            fingerprint.languages = PreferredLanguagePreference.languageList(for: fixed)
+        } else if let language = languages.first {
+            fingerprint.language = language
+        }
     }
 }

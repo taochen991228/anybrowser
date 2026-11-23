@@ -8,6 +8,7 @@ struct ProxyCard: View {
     @Binding var draft: ProfileDraft
     @ObservedObject var workbench: Workbench
     @ObservedObject private var templateStore = TransitTemplateStore.shared
+    @ObservedObject private var languageStore = PreferredLanguageStore.shared
     @State private var showingTemplatesSheet = false
     @State private var templateSeedURL = ""
     @State private var dropTargetedHop: Int?
@@ -52,6 +53,7 @@ struct ProxyCard: View {
                 Divider()
                 guardSection
             }
+            languagePinSection
             actionRow
             result
             sharedExit
@@ -650,6 +652,56 @@ struct ProxyCard: View {
         }
     }
 
+    // MARK: Global Pinned Browser Language
+
+    private var languagePinSection: some View {
+        let currentLang = draft.profile.fingerprint.language.trimmingCharacters(in: .whitespacesAndNewlines)
+        let needsApply = languageStore.isEnabled && currentLang != languageStore.language
+        return HStack(alignment: .center, spacing: 10) {
+            Toggle(isOn: $languageStore.isEnabled) {
+                Text("固定浏览器语言")
+                    .font(.system(size: 12, weight: .semibold))
+            }
+            .toggleStyle(.checkbox)
+            .accessibilityIdentifier("proxy-pin-language-toggle")
+
+            Picker("固定语言", selection: $languageStore.language) {
+                ForEach(PreferredLanguagePreference.presets) { option in
+                    Text(option.label).tag(option.tag)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .frame(width: 176)
+            .disabled(!languageStore.isEnabled)
+            .accessibilityIdentifier("proxy-pin-language-picker")
+
+            if needsApply {
+                Button("应用到当前 Profile") {
+                    draft.profile.fingerprint.language = languageStore.language
+                    draft.profile.fingerprint.languages = PreferredLanguagePreference.languageList(for: languageStore.language)
+                    workbench.notice = .init(text: "已将当前 Profile 浏览器语言设为 \(languageStore.language)，保存后生效。")
+                }
+                .buttonStyle(WorkbenchButtonStyle(.quiet))
+                .accessibilityIdentifier("proxy-pin-language-apply")
+            }
+
+            Spacer(minLength: 4)
+
+            Text(languageStore.isEnabled ? "按出口对齐时仅改时区，语言保持 \(languageStore.language)" : "按出口 IP 自动匹配当地语言")
+                .font(.system(size: 11))
+                .foregroundColor(WorkbenchPalette.muted)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(WorkbenchPalette.field.opacity(0.65), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(WorkbenchPalette.rule, lineWidth: 1)
+        }
+    }
+
     // MARK: Actions & Probe Result
 
     private var actionRow: some View {
@@ -665,7 +717,9 @@ struct ProxyCard: View {
             Button {
                 Task { await fillFromExit() }
             } label: {
-                Label("按出口 IP 填写时区和语言", systemImage: "globe")
+                Label(languageStore.activeLanguage.map { "按出口 IP 填写时区（语言固定 \($0)）" }
+                      ?? "按出口 IP 填写时区和语言",
+                      systemImage: "globe")
             }
             .buttonStyle(WorkbenchButtonStyle(.quiet))
             .accessibilityIdentifier("fill-from-exit")
@@ -822,11 +876,17 @@ struct ProxyCard: View {
         }
         guard let exit = found, draft.profile.id == profile.id,
               draft.profile.proxySpec == profile.proxySpec else { return }
-        guard !exit.timeZone.isEmpty || !exit.languages.isEmpty else {
+        let fixed = languageStore.activeLanguage
+        guard !exit.timeZone.isEmpty || !exit.languages.isEmpty || fixed != nil else {
             workbench.notice = .init(text: "出口信息里没有时区和语言，请手动填写。", isError: true)
             return
         }
-        exit.apply(to: &draft.profile.fingerprint)
-        workbench.notice = .init(text: "已按出口 IP 填写时区和语言，保存后生效。")
+        exit.apply(to: &draft.profile.fingerprint, fixedLanguage: fixed)
+        if let fixed {
+            let zoneNote = exit.timeZone.isEmpty ? "" : "（\(exit.timeZone)）"
+            workbench.notice = .init(text: "已按出口 IP 填写时区\(zoneNote)，浏览器语言保持固定为 \(fixed)，保存后生效。")
+        } else {
+            workbench.notice = .init(text: "已按出口 IP 填写时区和语言，保存后生效。")
+        }
     }
 }
