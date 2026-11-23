@@ -62,7 +62,7 @@ cd anybrowser
 open dist/AnyBrowser.app
 ```
 
-首次构建会下载并校验固定版本的引擎和扩展，随后复用本地缓存。构建产物 `dist/AnyBrowser.app` 内置 [Fingerprint Chromium 148.0.7778.215](https://github.com/adryfish/fingerprint-chromium/releases/tag/148.0.7778.215) 和 [Passkey Box v0.5.0](https://github.com/riba2534/passkey-box/releases/tag/v0.5.0)，采用本机 ad-hoc 签名。自己构建的应用没有隔离属性，可以直接打开。
+首次构建会下载并校验固定版本的引擎和扩展，随后复用本地缓存。构建产物 `dist/AnyBrowser.app` 内置 [Fingerprint Chromium 148.0.7778.215](https://github.com/adryfish/fingerprint-chromium/releases/tag/148.0.7778.215) 和 [Passkey Box v0.7.0](https://github.com/riba2534/passkey-box/releases/tag/v0.7.0)，采用本机 ad-hoc 签名。自己构建的应用没有隔离属性，可以直接打开。
 
 ## 日常使用
 
@@ -157,6 +157,7 @@ anybrowserctl create --name 店铺 --preset win11-chrome --proxy-from-library un
 anybrowserctl create --count 5 --prefix 店铺 --group 电商 --proxy-from-library unused
 anybrowserctl update 店铺 --tag 美区 --json '{"fingerprint":{"timeZone":"America/New_York"}}'
 anybrowserctl start 店铺 --headless --url https://example.com --arg --mute-audio
+anybrowserctl reset-identity 店铺
 anybrowserctl cookies export 店铺 --output cookies.json
 anybrowserctl cookies import 店铺 cookies.txt
 anybrowserctl selfcheck 店铺 --pretty
@@ -182,6 +183,7 @@ Profile 可以用 id 或名称指定，重名时须用 id；`restore` 在回收�
 | `POST /api/v1/profiles/{id}/start` | 启动，请求体可选 `{"headless","urls","args"}`；返回 `{"profile","debug":{"http","webSocket"},"startedFresh","warnings"}`，已在运行时同样返回 |
 | `POST /api/v1/profiles/{id}/restart` | 停止后按保存的配置重新启动，请求体同 start |
 | `POST /api/v1/profiles/{id}/stop` | 停止，`?force=1` 强制结束；返回 `{"profile"}` |
+| `POST /api/v1/profiles/{id}/reset-identity` | 重置且随机指纹：停止（必要时强制）、清空全部网站数据、换新身份并启动；返回 `{"profile","config","warnings"}` |
 | `GET /api/v1/profiles/{id}/log` | 本次运行 AnyBrowser 启动它时的浏览器输出：`{"log"}`，没有时为 `null` |
 | `GET /api/v1/profiles/{id}/cookies` | 导出 Cookie：`{"cookies":[…],"count","skipped","format","startedHeadless","warnings"}`；`?format=devTools` 改用 DevTools 格式 |
 | `POST /api/v1/profiles/{id}/cookies` | 导入 Cookie，请求体是 Cookie 文件本身；返回 `{"imported","skipped","evicted","displaced","summary","startedHeadless","warnings"}` |
@@ -207,7 +209,7 @@ Proxy 对象为 `{"id","url","hasCredentials","label","tags","note","createdAt",
 | 404、405 | `not_found`、`method_not_allowed` | 没有这个接口、Profile 或代理；方法不对时 `Allow` 头列出可用的方法 |
 | 409 | `busy`、`running`、`trashed`、`not_running`、`conflict`、`read_only` | 正在执行另一个操作、需要先停止、已在回收站、需要先启动、端口种子或代理地址已被占用、数据库由更新版本写入 |
 | 413 | `payload_too_large` | 请求头和请求体合计超过 64 KB |
-| 500、503 | `start_failed`、`stop_failed`、`cookies_failed`、`selfcheck_failed` 等；`unavailable` | 操作失败；浏览器在运行但调试端口尚未就绪 |
+| 500、503 | `start_failed`、`stop_failed`、`reset_failed`、`cookies_failed`、`selfcheck_failed` 等；`unavailable` | 操作失败；浏览器在运行但调试端口尚未就绪 |
 
 #### 新建与修改
 
@@ -315,7 +317,7 @@ AI Agent 可以先用 `anybrowserctl start <Profile>` 拿到 `debug.http`，再�
 
 再设置 `ANYBROWSER_TEST_PASSKEY_SERVER`、`ANYBROWSER_TEST_PASSKEY_USERNAME`、`ANYBROWSER_TEST_PASSKEY_PASSWORD` 和 `ANYBROWSER_TEST_PASSKEY_RP`（[passkey-box](https://github.com/riba2534/passkey-box) 的 `e2e/rp` 测试网站，例如 `http://localhost:18422`），会额外启动一个带账号的 Profile，在要求用户验证的网站上完成注册和登录，并确认全程没有打开其他窗口。
 
-内置引擎和 Passkey Box 的版本与 SHA-256 统一写在 `scripts/versions.env`，构建脚本从这里读取，单元测试检查 `BundledVersions` 与它一致。`scripts/check-updates.sh` 把它们与上游最新发布对比，并列出 Chrome 稳定版和内核相差几个大版本；已是最新时以 0 退出，有可用更新或内核落后 2 个及以上大版本时以 10 退出，并给出新版本的 SHA-256 和需要修改的文件。CI 在每次推送和 PR 上打包应用，再对这个包跑全部测试（含真实浏览器测试）；推送 `v*` tag 时对即将发布的包跑同样的测试，通过后发布 ZIP 和 `SHA256SUMS`。每周一次的定时任务运行 `check-updates.sh`，有更新时开一个 issue，已有未关闭的同名 issue 时追加评论。
+内置引擎和 Passkey Box 的版本与 SHA-256 统一写在 `scripts/versions.env`，构建脚本从这里读取，单元测试检查 `BundledVersions` 与它一致。`scripts/check-updates.sh` 把它们与上游最新发布对比，并列出 Chrome 稳定版和内核相差几个大版本；已是最新时以 0 退出，有可用更新或内核落后 2 个及以上大版本时以 10 退出，并给出新版本的 SHA-256 和需要修改的文件。本地用 `scripts/test.sh` 跑全量测试，改动发布相关路径前再跑一次 `--engine` 的真实浏览器套件；推送 `v*` tag 时，发布流水线先对即将发布的包跑全部测试，通过后发布 ZIP 和 `SHA256SUMS`。每周一次的定时任务运行 `check-updates.sh`，有更新时开一个 issue，已有未关闭的同名 issue 时追加评论。
 
 ## 贡献
 
