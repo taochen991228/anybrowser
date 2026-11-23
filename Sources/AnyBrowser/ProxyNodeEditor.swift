@@ -22,6 +22,9 @@ struct ProxyNodeEditor: View {
     @State private var showPassword: Bool = false
     @State private var lastWrittenText: String?
     @State private var pasteFeedback: (text: String, isError: Bool)?
+    /// Incremented only on smart-paste so the active macOS NSTextField field editor flushes the
+    /// raw pasted string and renders the split `host` / `port` / `username` / `password` cleanly.
+    @State private var smartPasteRevision: Int = 0
 
     private var availableSchemes: [String] {
         allowHTTPS ? ["http", "socks5", "https"] : ["http", "socks5"]
@@ -48,6 +51,7 @@ struct ProxyNodeEditor: View {
                     .padding(.horizontal, 10)
                     .frame(height: 34)
                     .fieldSurface()
+                    .id("\(identifierPrefix)-host-\(smartPasteRevision)")
                     .accessibilityIdentifier(identifierPrefix)
 
                 TextField("端口", text: portBinding,
@@ -57,6 +61,7 @@ struct ProxyNodeEditor: View {
                     .padding(.horizontal, 10)
                     .frame(width: 82, height: 34)
                     .fieldSurface()
+                    .id("\(identifierPrefix)-port-\(smartPasteRevision)")
                     .accessibilityIdentifier("\(identifierPrefix)-port")
 
                 Button {
@@ -95,6 +100,7 @@ struct ProxyNodeEditor: View {
                     .padding(.horizontal, 10)
                     .frame(height: 32)
                     .fieldSurface()
+                    .id("\(identifierPrefix)-user-\(smartPasteRevision)")
                     .accessibilityIdentifier("\(identifierPrefix)-username")
 
                 HStack(spacing: 4) {
@@ -109,6 +115,7 @@ struct ProxyNodeEditor: View {
                     }
                     .textFieldStyle(.plain)
                     .font(.system(size: 12, design: .monospaced))
+                    .id("\(identifierPrefix)-pass-\(smartPasteRevision)")
                     .accessibilityIdentifier("\(identifierPrefix)-password")
 
                     if !password.isEmpty {
@@ -258,6 +265,9 @@ struct ProxyNodeEditor: View {
         }
         pasteFeedback = (summary, false)
         writeBack()
+        DispatchQueue.main.async {
+            smartPasteRevision &+= 1
+        }
         return true
     }
 
