@@ -142,6 +142,14 @@ done
 for product in "${products[@]}"; do
     /usr/bin/install -m 755 "$bin_path/$product" "$contents/MacOS/$product"
 done
+# Build the lightweight Objective-C Dock icon & menu-bar branding dylib.
+dock_dylib="$contents/Frameworks/libAnyBrowserDockIcon.dylib"
+/usr/bin/clang -arch arm64 -dynamiclib -fobjc-arc -O2 -mmacosx-version-min=12.0 \
+    -framework Foundation -framework AppKit -framework QuartzCore \
+    -install_name "@rpath/libAnyBrowserDockIcon.dylib" \
+    "$root/Sources/AnyBrowserDockIcon/DockIconBootstrap.m" \
+    -o "$dock_dylib"
+/usr/bin/codesign --force --sign - --timestamp=none "$dock_dylib"
 /usr/bin/plutil -insert AnyBrowserEngineVersion -string "$engine_version" "$contents/Info.plist"
 /usr/bin/plutil -insert AnyBrowserEngineSHA256 -string "$engine_sha256" "$contents/Info.plist"
 /usr/bin/plutil -insert AnyBrowserPasskeyBoxVersion -string "$passkey_version" "$contents/Info.plist"

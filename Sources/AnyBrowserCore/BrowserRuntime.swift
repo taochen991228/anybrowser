@@ -10,6 +10,8 @@ public struct BrowserEngine: Sendable {
     /// The AnyBrowserRelay helper beside the app, which a proxy with credentials needs; app
     /// bundles from before 0.5 have none.
     var relayExecutable: URL?
+    /// Optional runtime Dock icon & menu-bar branding dylib bundled in Contents/Frameworks/.
+    var dockIconLibrary: URL? = nil
 
     public static func bundled(in bundleURL: URL = Bundle.main.bundleURL) throws -> BrowserEngine {
         guard let root = ProcessInspection.canonicalURL(bundleURL, isDirectory: true) else {
@@ -40,8 +42,12 @@ public struct BrowserEngine: Sendable {
         let relay = ProcessInspection.canonicalURL(relayURL).flatMap {
             $0.path == relayURL.path && FileManager.default.isExecutableFile(atPath: $0.path) ? $0 : nil
         }
+        let dockLibURL = root.appendingPathComponent("Contents/Frameworks/libAnyBrowserDockIcon.dylib")
+        let dockLib = ProcessInspection.canonicalURL(dockLibURL).flatMap {
+            $0.path == dockLibURL.path && FileManager.default.isReadableFile(atPath: $0.path) ? $0 : nil
+        }
         return BrowserEngine(version: version, executable: executable, passkeyBoxDirectory: extensionURL,
-                             relayExecutable: relay)
+                             relayExecutable: relay, dockIconLibrary: dockLib)
     }
 }
 
@@ -310,8 +316,12 @@ public final class BrowserRuntime: ObservableObject {
                 try await removeSiteData(for: id)
             }
             // The bundled engine blocks third-party cookies by default; a stock Chrome does not, and
-            // Stripe's `.m.stripe.com` anchor only exists while they are allowed.
-            try? ThirdPartyCookiePosture.apply(in: directory)
+            // Stripe's `.m.stripe.com` anchor only exists while they are allowed. Also ensure the
+            // IdentityShim badge icon stays pinned in the top-right toolbar.
+            let identityShimID = IdentityShim.isNeeded(for: engine.version, profile: profile)
+                ? IdentityShim.extensionID(for: IdentityShim.directory(in: storage, for: profile.id))
+                : nil
+            try? ThirdPartyCookiePosture.apply(in: directory, pinnedExtensionID: identityShimID)
             stopWatching(id)
             let log = LaunchLog()
             logs[id] = log
@@ -336,6 +346,23 @@ public final class BrowserRuntime: ObservableObject {
                 + (overrides.headless ? ["--headless=new"] : []) + extraArguments
             let child = Process()
             child.executableURL = engine.executable
+            if !overrides.headless, let dockLib = engine.dockIconLibrary {
+                do {
+                    let prepared = try ProfileDockIcon.prepare(for: profile, engine: engine, in: storage)
+                    var env = ProcessInfo.processInfo.environment
+                    if let existing = env["DYLD_INSERT_LIBRARIES"], !existing.isEmpty {
+                        env["DYLD_INSERT_LIBRARIES"] = "\(dockLib.path):\(existing)"
+                    } else {
+                        env["DYLD_INSERT_LIBRARIES"] = dockLib.path
+                    }
+                    env["ANYBROWSER_DOCK_TAG"] = prepared.badgeLabel
+                    env["ANYBROWSER_DOCK_COLOR"] = prepared.colorHex
+                    env["ANYBROWSER_DOCK_ICON_PATH"] = prepared.iconURL.path
+                    child.environment = env
+                } catch {
+                    log.note("自定义 Dock 图标准备失败，已回退默认图标：\(error.localizedDescription)")
+                }
+            }
             child.arguments = arguments
             child.standardInput = FileHandle.nullDevice
             child.standardOutput = output

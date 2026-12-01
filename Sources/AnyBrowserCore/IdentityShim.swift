@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -49,6 +50,21 @@ enum IdentityShim {
         true
     }
 
+    /// Computes Chromium's deterministic unpacked extension ID for `directory`:
+    /// first 16 bytes of SHA-256(canonicalPath), hex digits mapped `0-9a-f` -> `a-p`.
+    static func extensionID(for directory: URL) -> String {
+        let canonical = ProcessInspection.canonicalURL(directory, isDirectory: true)?.path ?? directory.path
+        let digest = SHA256.hash(data: Data(canonical.utf8))
+        let alphabet = Array("abcdefghijklmnop")
+        var result = ""
+        result.reserveCapacity(32)
+        for byte in digest.prefix(16) {
+            result.append(alphabet[Int(byte >> 4)])
+            result.append(alphabet[Int(byte & 0x0F)])
+        }
+        return result
+    }
+
     static func prepare(for profile: BrowserProfile, in storage: URL) throws {
         try ProfileExtensions.prepareRoot(in: storage, for: profile.id)
         let target = directory(in: storage, for: profile.id)
@@ -56,13 +72,19 @@ enum IdentityShim {
                                                 attributes: [.posixPermissions: 0o700])
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: target.path)
 
-        let files = [
-            "manifest.json": Data(manifest.utf8),
+        let badgeLabel = ProfileDockIcon.dockBadgeLabel(for: profile.name)
+        var files: [String: Data] = [
+            "manifest.json": Data(manifest(title: profile.name).utf8),
             "content.js": Data(script(seed: profile.fingerprint.seed,
                                       values: .from(profile.fingerprint),
                                       isPrivate: profile.launch.incognito,
                                       connection: .from(profile)).utf8),
         ]
+        if let icon48 = try? ProfileDockIcon.renderToolbarBadgePNG(label: badgeLabel, size: 48),
+           let icon128 = try? ProfileDockIcon.renderToolbarBadgePNG(label: badgeLabel, size: 128) {
+            files["icon48.png"] = icon48
+            files["icon128.png"] = icon128
+        }
         for (name, data) in files {
             try PrivateFile.update(data, at: target.appendingPathComponent(name),
                                    failure: "无法写入身份一致性扩展。")
@@ -214,6 +236,46 @@ enum IdentityShim {
     }
 
     """
+
+    static func manifest(title: String) -> String {
+        let escapedTitle = title
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+        return """
+        {
+          "manifest_version": 3,
+          "name": "AnyBrowser Identity Guard",
+          "version": "1.3.0",
+          "description": "Keeps Canvas text metrics and screen values consistent with this Profile.",
+          "minimum_chrome_version": "111",
+          "incognito": "spanning",
+          "icons": {
+            "48": "icon48.png",
+            "128": "icon128.png"
+          },
+          "action": {
+            "default_icon": {
+              "48": "icon48.png",
+              "128": "icon128.png"
+            },
+            "default_title": "\(escapedTitle)"
+          },
+          "host_permissions": ["<all_urls>"],
+          "content_scripts": [{
+            "matches": ["<all_urls>"],
+            "all_frames": true,
+            "match_about_blank": true,
+            "match_origin_as_fallback": true,
+            "run_at": "document_start",
+            "world": "MAIN",
+            "js": ["content.js"]
+          }]
+        }
+
+        """
+    }
 
     /// The content script for one seed. Everything it needs is a closure constant, and every part
     /// installs itself only while its targets still have their native functions, so a second

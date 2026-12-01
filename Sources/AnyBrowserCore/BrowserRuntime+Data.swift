@@ -215,6 +215,7 @@ extension BrowserRuntime {
             lock = try lockDirectory(data)
         }
         try beforeDeleting()
+        ProfileDockIcon.remove(for: id, in: storage)
         let unremoved = await Self.remove(targets)
         let failures = skipped + unremoved
         if !failures.isEmpty {

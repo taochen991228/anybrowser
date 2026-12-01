@@ -12,9 +12,9 @@ public enum ThirdPartyCookiePosture {
     /// The largest Preferences file worth rewriting; anything bigger is left as it is.
     private static let maximumBytes = 8 * 1024 * 1024
 
-    /// Sets the Profile's posture. Best effort: a Profile whose preferences cannot be read or
-    /// written still launches, only with the engine default.
-    public static func apply(in directory: URL) throws {
+    /// Sets the Profile's posture and optionally ensures an extension ID is pinned in the toolbar.
+    /// Best effort: a Profile whose preferences cannot be read or written still launches.
+    public static func apply(in directory: URL, pinnedExtensionID: String? = nil) throws {
         try PrivateDirectory.ensure(directory)
         let defaultDirectory = directory.appendingPathComponent("Default", isDirectory: true)
         try PrivateDirectory.ensure(defaultDirectory)
@@ -31,11 +31,25 @@ public enum ThirdPartyCookiePosture {
                 root = parsed
             }
         }
+        var changed = false
         var profile = root["profile"] as? [String: Any] ?? [:]
         // Chromium reformats this file on every quit, so comparing bytes would always miss.
-        if profile["cookie_controls_mode"] as? Int == 0 { return }
-        profile["cookie_controls_mode"] = 0
-        root["profile"] = profile
+        if profile["cookie_controls_mode"] as? Int != 0 {
+            profile["cookie_controls_mode"] = 0
+            root["profile"] = profile
+            changed = true
+        }
+        if let pinnedExtensionID, !pinnedExtensionID.isEmpty {
+            var extensions = root["extensions"] as? [String: Any] ?? [:]
+            var pinned = extensions["pinned_extensions"] as? [String] ?? []
+            if !pinned.contains(pinnedExtensionID) {
+                pinned.append(pinnedExtensionID)
+                extensions["pinned_extensions"] = pinned
+                root["extensions"] = extensions
+                changed = true
+            }
+        }
+        guard changed else { return }
         guard let data = try? JSONSerialization.data(withJSONObject: root, options: [.sortedKeys]) else {
             throw ProfileError.invalid("无法写入 Profile 的偏好设置。")
         }
