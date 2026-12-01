@@ -106,7 +106,7 @@ struct BitwardenIdentityCard: View {
                         TextField("账号邮箱（如 103-1@vw.local）", text: $bindEmail)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 12, design: .monospaced))
-                        SecureField("主密码（仅加密存入 macOS 钥匙串）", text: $bindPassword)
+                        SecureField("主密码（留空则使用全局统一主密码）", text: $bindPassword)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 12))
                         HStack {

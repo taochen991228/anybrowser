@@ -357,7 +357,8 @@ public enum BitwardenInstall {
         }
 
         let identity = VaultwardenClient.makeAccountIdentity(for: profile)
-        let password = VaultwardenClient.generateRandomPassword()
+        let unified = VaultwardenAccountStore.unifiedPassword(in: storage)
+        let password = (unified?.isEmpty == false) ? unified! : VaultwardenClient.generateRandomPassword()
         guard let record = try? await VaultwardenClient.registerAccount(
             serverURL: serverURL,
             email: identity.email,
@@ -366,7 +367,9 @@ public enum BitwardenInstall {
         ) else {
             return nil
         }
-        try? VaultwardenAccountStore.save(record, password: password, for: profile.id, in: storage)
+        // Only save a per-Profile password override when not using the unified master password.
+        let perProfilePassword = (unified?.isEmpty == false) ? nil : password
+        try? VaultwardenAccountStore.save(record, password: perProfilePassword, for: profile.id, in: storage)
         return (record.email, password, record.name)
     }
 

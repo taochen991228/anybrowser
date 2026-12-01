@@ -3,27 +3,19 @@ import CryptoKit
 import Foundation
 import Security
 
-/// Global Vaultwarden connection & optional sync-gate settings stored in `<storage>/vaultwarden-config.json`.
+/// Global Vaultwarden connection settings stored in `<storage>/vaultwarden-config.json`.
 public struct VaultwardenConfig: Codable, Equatable, Sendable {
     public static let defaultServerURL = "http://127.0.0.1:18222"
 
     public var serverURL: String
     public var locale: String
-    /// Optional shell command to open an external sync gate (e.g. for mobile sync). Empty disables the button.
-    public var syncGateOpenCommand: String
-    /// Optional shell command to close an external sync gate.
-    public var syncGateCloseCommand: String
 
     public init(
         serverURL: String = VaultwardenConfig.defaultServerURL,
-        locale: String = "zh-CN",
-        syncGateOpenCommand: String = "",
-        syncGateCloseCommand: String = ""
+        locale: String = "zh-CN"
     ) {
         self.serverURL = serverURL
         self.locale = locale
-        self.syncGateOpenCommand = syncGateOpenCommand
-        self.syncGateCloseCommand = syncGateCloseCommand
     }
 
     public var normalizedServerURL: URL {
@@ -82,8 +74,26 @@ public struct VaultwardenAccountRecord: Codable, Equatable, Sendable {
 /// and master passwords in macOS Keychain (with an isolated in-memory store for unit tests).
 public enum VaultwardenAccountStore {
     private static let keychainService = "com.anybrowser.vaultwarden"
+    private static let unifiedPasswordAccount = "__unified_master_password__"
     private static let testLock = NSLock()
     private static var testPasswords: [String: String] = [:]
+
+    public static func unifiedPassword(in storage: URL) -> String? {
+        readKeychainPassword(account: unifiedPasswordAccount, in: storage)
+    }
+
+    public static func saveUnifiedPassword(_ password: String, in storage: URL) throws {
+        let trimmed = password.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            deleteUnifiedPassword(in: storage)
+            return
+        }
+        try writeKeychainPassword(trimmed, account: unifiedPasswordAccount, in: storage)
+    }
+
+    public static func deleteUnifiedPassword(in storage: URL) {
+        deleteKeychainPassword(account: unifiedPasswordAccount, in: storage)
+    }
 
     public static func fileURL(in storage: URL) -> URL {
         storage.appendingPathComponent("vaultwarden-accounts.json")
@@ -135,6 +145,21 @@ public enum VaultwardenAccountStore {
 
     public static func password(for profileID: UUID, in storage: URL) -> String? {
         let account = profileID.uuidString.lowercased()
+        if let perProfile = readKeychainPassword(account: account, in: storage), !perProfile.isEmpty {
+            return perProfile
+        }
+        return unifiedPassword(in: storage)
+    }
+
+    public static func savePassword(_ password: String, for profileID: UUID, in storage: URL) throws {
+        try writeKeychainPassword(password, account: profileID.uuidString.lowercased(), in: storage)
+    }
+
+    public static func deletePassword(for profileID: UUID, in storage: URL) {
+        deleteKeychainPassword(account: profileID.uuidString.lowercased(), in: storage)
+    }
+
+    private static func readKeychainPassword(account: String, in storage: URL) -> String? {
         if !usesRealKeychain(for: storage) {
             testLock.lock()
             defer { testLock.unlock() }
@@ -153,8 +178,7 @@ public enum VaultwardenAccountStore {
         return String(data: data, encoding: .utf8)
     }
 
-    public static func savePassword(_ password: String, for profileID: UUID, in storage: URL) throws {
-        let account = profileID.uuidString.lowercased()
+    private static func writeKeychainPassword(_ password: String, account: String, in storage: URL) throws {
         if !usesRealKeychain(for: storage) {
             testLock.lock()
             testPasswords["\(storage.path)::\(account)"] = password
@@ -185,8 +209,7 @@ public enum VaultwardenAccountStore {
         }
     }
 
-    public static func deletePassword(for profileID: UUID, in storage: URL) {
-        let account = profileID.uuidString.lowercased()
+    private static func deleteKeychainPassword(account: String, in storage: URL) {
         if !usesRealKeychain(for: storage) {
             testLock.lock()
             testPasswords.removeValue(forKey: "\(storage.path)::\(account)")
@@ -213,6 +236,29 @@ public enum VaultwardenAccountStore {
         var userId: String?
         var credFile: String?
         var seededAt: String?
+    }
+
+    /// Imports any remaining entries from legacy `profiles-map.json` into AnyBrowser's own store + Keychain.
+    @discardableResult
+    public static func importAllLegacyMappingsIfPresent(in storage: URL) -> Int {
+        guard usesRealKeychain(for: storage) else { return 0 }
+        let legacyBase = ProcessInfo.processInfo.environment["ANYBROWSER_VAULTWARDEN_DIR"]
+            ?? "/Users/tjs/Documents/vault-lab/experiments/vaultwarden"
+        let legacyMapURL = URL(fileURLWithPath: legacyBase, isDirectory: true)
+            .appendingPathComponent("vw-data/device-accounts/profiles-map.json")
+        guard let data = try? Data(contentsOf: legacyMapURL),
+              let map = try? JSONDecoder().decode([String: LegacyEntry].self, from: data) else {
+            return 0
+        }
+        var imported = 0
+        for (rawID, _) in map {
+            guard let uuid = UUID(uuidString: rawID) else { continue }
+            if loadAll(in: storage)[uuid.uuidString.lowercased()] == nil,
+               importLegacyMappingIfPresent(for: uuid, in: storage) != nil {
+                imported += 1
+            }
+        }
+        return imported
     }
 
     private static func importLegacyMappingIfPresent(for profileID: UUID, in storage: URL) -> VaultwardenAccountRecord? {
@@ -377,6 +423,177 @@ public enum VaultwardenClient {
             userId: nil,
             createdAt: ISO8601DateFormatter().string(from: Date())
         )
+    }
+
+    /// Rotates an existing Vaultwarden account's master password losslessly (re-wraps the same
+    /// UserKey so all saved passwords, TOTP secrets, and Passkeys remain 100% intact).
+    /// Returns `true` if rotated, `false` if the account already uses `newPassword`.
+    public static func changeMasterPassword(
+        serverURL: URL,
+        email: String,
+        oldPassword: String,
+        newPassword: String
+    ) async throws -> Bool {
+        let normalizedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalizedEmail.isEmpty, !newPassword.isEmpty else {
+            throw ProfileError.invalid("邮箱或新主密码不能为空。")
+        }
+
+        // 1. Fetch KDF params via /identity/accounts/prelogin
+        let preloginURL = serverURL.appendingPathComponent("identity/accounts/prelogin")
+        let (preData, preResp) = try await postJSON(url: preloginURL, body: ["email": normalizedEmail])
+        guard (200...299).contains((preResp as? HTTPURLResponse)?.statusCode ?? 0),
+              let preJSON = try? JSONSerialization.jsonObject(with: preData) as? [String: Any] else {
+            throw ProfileError.invalid("无法获取账号 \(normalizedEmail) 的 KDF 参数。")
+        }
+        let kdfType = (preJSON["kdf"] as? Int) ?? (preJSON["Kdf"] as? Int) ?? 0
+        let kdfIterations = (preJSON["kdfIterations"] as? Int) ?? (preJSON["KdfIterations"] as? Int) ?? 600_000
+        guard kdfType == 0 else {
+            throw ProfileError.invalid("暂不支持非 PBKDF2 的 KDF 类型（\(kdfType)）。")
+        }
+
+        // 2. Check if account already authenticates with `newPassword`
+        let newMasterKey = try pbkdf2SHA256(
+            password: Data(newPassword.utf8),
+            salt: Data(normalizedEmail.utf8),
+            iterations: kdfIterations,
+            keyLength: 32
+        )
+        let newMasterPasswordHash = try pbkdf2SHA256(
+            password: newMasterKey,
+            salt: Data(newPassword.utf8),
+            iterations: 1,
+            keyLength: 32
+        ).base64EncodedString()
+
+        if (try? await requestToken(serverURL: serverURL, email: normalizedEmail, masterPasswordHash: newMasterPasswordHash)) != nil {
+            return false
+        }
+
+        guard !oldPassword.isEmpty else {
+            throw ProfileError.invalid("账号 \(normalizedEmail) 缺少旧密码，无法自动改密。")
+        }
+
+        // 3. Authenticate with `oldPassword` and unwrap existing 64-byte UserKey
+        let oldMasterKey = try pbkdf2SHA256(
+            password: Data(oldPassword.utf8),
+            salt: Data(normalizedEmail.utf8),
+            iterations: kdfIterations,
+            keyLength: 32
+        )
+        let oldMasterPasswordHash = try pbkdf2SHA256(
+            password: oldMasterKey,
+            salt: Data(oldPassword.utf8),
+            iterations: 1,
+            keyLength: 32
+        ).base64EncodedString()
+
+        let token = try await requestToken(serverURL: serverURL, email: normalizedEmail, masterPasswordHash: oldMasterPasswordHash)
+        let oldEncKey = hkdfExpandSHA256(prk: oldMasterKey, info: Data("enc".utf8))
+        let oldMacKey = hkdfExpandSHA256(prk: oldMasterKey, info: Data("mac".utf8))
+        let userKey = try decryptType2(cipherString: token.encUserKey, encKey: oldEncKey, macKey: oldMacKey)
+
+        // 4. Re-wrap the exact same UserKey with `newMasterKey`
+        let newEncKey = hkdfExpandSHA256(prk: newMasterKey, info: Data("enc".utf8))
+        let newMacKey = hkdfExpandSHA256(prk: newMasterKey, info: Data("mac".utf8))
+        let newEncUserKey = try encryptType2(plaintext: userKey, encKey: newEncKey, macKey: newMacKey)
+
+        // 5. Submit POST /api/accounts/password
+        let changeURL = serverURL.appendingPathComponent("api/accounts/password")
+        var request = URLRequest(url: changeURL, timeoutInterval: 10)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(token.accessToken)", forHTTPHeaderField: "Authorization")
+        request.httpBody = try JSONSerialization.data(withJSONObject: [
+            "masterPasswordHash": oldMasterPasswordHash,
+            "newMasterPasswordHash": newMasterPasswordHash,
+            "key": newEncUserKey,
+        ])
+        let (respData, resp) = try await performRequest(request)
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200...299).contains(status) else {
+            let msg = String(decoding: respData, as: UTF8.self)
+            throw ProfileError.invalid("修改 \(normalizedEmail) 主密码失败（HTTP \(status)）：\(msg.prefix(120))")
+        }
+        return true
+    }
+
+    private static func requestToken(
+        serverURL: URL,
+        email: String,
+        masterPasswordHash: String
+    ) async throws -> (accessToken: String, encUserKey: String) {
+        let tokenURL = serverURL.appendingPathComponent("identity/connect/token")
+        var comps = URLComponents()
+        comps.queryItems = [
+            URLQueryItem(name: "scope", value: "api"),
+            URLQueryItem(name: "client_id", value: "web"),
+            URLQueryItem(name: "deviceType", value: "9"),
+            URLQueryItem(name: "deviceIdentifier", value: UUID().uuidString.lowercased()),
+            URLQueryItem(name: "deviceName", value: "anybrowser"),
+            URLQueryItem(name: "grant_type", value: "password"),
+            URLQueryItem(name: "username", value: email),
+            URLQueryItem(name: "password", value: masterPasswordHash),
+        ]
+        var request = URLRequest(url: tokenURL, timeoutInterval: 10)
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data((comps.percentEncodedQuery ?? "").utf8)
+        let (data, response) = try await performRequest(request)
+        guard (200...299).contains((response as? HTTPURLResponse)?.statusCode ?? 0),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let accessToken = json["access_token"] as? String,
+              let encUserKey = json["Key"] as? String else {
+            throw ProfileError.invalid("账号 \(email) 登录认证失败。")
+        }
+        return (accessToken, encUserKey)
+    }
+
+    private static func decryptType2(cipherString: String, encKey: Data, macKey: Data) throws -> Data {
+        guard cipherString.hasPrefix("2.") else {
+            throw ProfileError.invalid("不支持的 Bitwarden 密文格式。")
+        }
+        let parts = cipherString.dropFirst(2).split(separator: "|", omittingEmptySubsequences: false)
+        guard parts.count == 3,
+              let iv = Data(base64Encoded: String(parts[0])),
+              let ciphertext = Data(base64Encoded: String(parts[1])),
+              let mac = Data(base64Encoded: String(parts[2])) else {
+            throw ProfileError.invalid("无法解析 Bitwarden 密文结构。")
+        }
+        var expected = HMAC<SHA256>(key: SymmetricKey(data: macKey))
+        expected.update(data: iv)
+        expected.update(data: ciphertext)
+        guard Data(expected.finalize()) == mac else {
+            throw ProfileError.invalid("Bitwarden 密钥 MAC 校验失败（旧密码可能不匹配）。")
+        }
+        let bufferSize = ciphertext.count + kCCBlockSizeAES128
+        var outBuffer = Data(count: bufferSize)
+        var outLength = 0
+        let status = outBuffer.withUnsafeMutableBytes { outPtr in
+            ciphertext.withUnsafeBytes { inPtr in
+                encKey.withUnsafeBytes { keyPtr in
+                    iv.withUnsafeBytes { ivPtr in
+                        CCCrypt(
+                            CCOperation(kCCDecrypt),
+                            CCAlgorithm(kCCAlgorithmAES),
+                            CCOptions(kCCOptionPKCS7Padding),
+                            keyPtr.baseAddress,
+                            encKey.count,
+                            ivPtr.baseAddress,
+                            inPtr.baseAddress,
+                            ciphertext.count,
+                            outPtr.baseAddress,
+                            bufferSize,
+                            &outLength
+                        )
+                    }
+                }
+            }
+        }
+        guard status == kCCSuccess else {
+            throw ProfileError.invalid("AES-256-CBC 解密 UserKey 失败。")
+        }
+        return outBuffer.prefix(outLength)
     }
 
     /// Generates a deterministic-looking, collision-resistant isolated email & display name for a Profile.
