@@ -75,8 +75,46 @@ public struct VaultwardenAccountRecord: Codable, Equatable, Sendable {
 public enum VaultwardenAccountStore {
     private static let keychainService = "com.anybrowser.vaultwarden"
     private static let unifiedPasswordAccount = "__unified_master_password__"
+    private static let tunnelTokenAccount = "__cf_tunnel_token__"
     private static let testLock = NSLock()
     private static var testPasswords: [String: String] = [:]
+
+    public static func tunnelToken(in storage: URL) -> String? {
+        if let existing = readKeychainPassword(account: tunnelTokenAccount, in: storage), !existing.isEmpty {
+            return existing
+        }
+        // One-time read-only migration from legacy .tunnel.env if present
+        guard usesRealKeychain(for: storage) else { return nil }
+        let legacyBase = ProcessInfo.processInfo.environment["ANYBROWSER_VAULTWARDEN_DIR"]
+            ?? "/Users/tjs/Documents/vault-lab/experiments/vaultwarden"
+        let envURL = URL(fileURLWithPath: legacyBase, isDirectory: true).appendingPathComponent(".tunnel.env")
+        guard let raw = try? String(contentsOf: envURL, encoding: .utf8) else { return nil }
+        for line in raw.split(whereSeparator: \.isNewline) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("VW_CF_TUNNEL_TOKEN=") {
+                let value = String(trimmed.dropFirst("VW_CF_TUNNEL_TOKEN=".count))
+                    .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'")))
+                if !value.isEmpty {
+                    try? saveTunnelToken(value, in: storage)
+                    return value
+                }
+            }
+        }
+        return nil
+    }
+
+    public static func saveTunnelToken(_ token: String, in storage: URL) throws {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            deleteKeychainPassword(account: tunnelTokenAccount, in: storage)
+            return
+        }
+        try writeKeychainPassword(trimmed, account: tunnelTokenAccount, in: storage)
+    }
+
+    public static func deleteTunnelToken(in storage: URL) {
+        deleteKeychainPassword(account: tunnelTokenAccount, in: storage)
+    }
 
     public static func unifiedPassword(in storage: URL) -> String? {
         readKeychainPassword(account: unifiedPasswordAccount, in: storage)

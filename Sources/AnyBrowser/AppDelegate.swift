@@ -1,3 +1,4 @@
+import AnyBrowserCore
 import AppKit
 
 /// Asks about unsaved edits before AnyBrowser quits, however the quit was asked for (⌘Q, the Dock,
@@ -28,5 +29,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         default:
             return .terminateCancel
         }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        VaultwardenService.terminateSyncGateOnExit()
     }
 }

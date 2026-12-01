@@ -1,8 +1,18 @@
+import Darwin
 import Foundation
 
-/// Health and pure-Swift Bitwarden patch status.
-/// Completely decoupled from how or where Vaultwarden is hosted (no external scripts or PID checks).
+/// Health, native Swift sync-gate state, and pure-Swift Bitwarden patch status.
 public struct VaultwardenStatus: Equatable, Sendable {
+    public enum SyncGate: Equatable, Sendable {
+        case closed
+        case open(remainingSeconds: Int)
+
+        public var isOpen: Bool {
+            if case .open = self { return true }
+            return false
+        }
+    }
+
     public enum Fido2PatchState: Equatable, Sendable {
         case patched
         case unpatched
@@ -10,16 +20,159 @@ public struct VaultwardenStatus: Equatable, Sendable {
     }
 
     public var isVaultwardenOnline: Bool
+    public var syncGate: SyncGate
+    public var hasTunnelToken: Bool
     public var fido2PatchState: Fido2PatchState
     public var managedLoginPatched: Bool
     public var webVaultURL: URL
 
     public static let offline = VaultwardenStatus(
         isVaultwardenOnline: false,
+        syncGate: .closed,
+        hasTunnelToken: false,
         fido2PatchState: .extensionMissing,
         managedLoginPatched: false,
         webVaultURL: URL(string: VaultwardenConfig.defaultServerURL)!
     )
+}
+
+/// Native Swift Cloudflare Tunnel lifecycle manager for temporary mobile sync.
+/// Replaces external `gate-open.sh`, `gate-close.sh`, and `.pid` files completely.
+actor SyncGateController {
+    static let shared = SyncGateController()
+    private static let pidLock = NSLock()
+    private static var activePID: Int32 = 0
+
+    private var process: Process?
+    private var expiresAt: Date?
+    private var autoCloseTask: Task<Void, Never>?
+
+    private static func setActivePID(_ pid: Int32) {
+        pidLock.lock()
+        activePID = pid
+        pidLock.unlock()
+    }
+
+    /// Called synchronously on app termination so an open tunnel never lingers after quit.
+    static func terminateOnAppExit() {
+        pidLock.lock()
+        let pid = activePID
+        activePID = 0
+        pidLock.unlock()
+        if pid > 0 {
+            kill(pid, SIGTERM)
+        }
+    }
+
+    func state() -> VaultwardenStatus.SyncGate {
+        guard let process, process.isRunning, let expiresAt else {
+            cleanupDeadProcess()
+            return .closed
+        }
+        let remaining = max(0, Int(expiresAt.timeIntervalSinceNow.rounded(.up)))
+        if remaining == 0 {
+            closeNow()
+            return .closed
+        }
+        return .open(remainingSeconds: remaining)
+    }
+
+    func open(minutes: Int, storage: URL) async throws {
+        let clamped = max(1, min(minutes, 60))
+        guard let token = VaultwardenAccountStore.tunnelToken(in: storage), !token.isEmpty else {
+            throw ProfileError.invalid("尚未配置 Cloudflare Tunnel Token，请先在下方填写并保存。")
+        }
+        guard let cloudflared = resolveCloudflaredPath() else {
+            throw ProfileError.invalid("未找到 cloudflared（请先通过 brew install cloudflared 安装）。")
+        }
+
+        closeNow()
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: cloudflared)
+        proc.arguments = [
+            "tunnel", "--no-autoupdate", "--protocol", "http2", "--loglevel", "warn", "run",
+        ]
+        var env = ProcessInfo.processInfo.environment
+        env["TUNNEL_TOKEN"] = token
+        proc.environment = env
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+
+        do {
+            try proc.run()
+        } catch {
+            throw ProfileError.invalid("启动 cloudflared 失败：\(error.localizedDescription)")
+        }
+
+        process = proc
+        Self.setActivePID(proc.processIdentifier)
+        let deadline = Date().addingTimeInterval(TimeInterval(clamped * 60))
+        expiresAt = deadline
+
+        try await Task.sleep(nanoseconds: 1_200_000_000)
+        guard proc.isRunning else {
+            closeNow()
+            throw ProfileError.invalid("Cloudflare Tunnel 启动后立即退出，请检查 Tunnel Token 是否有效。")
+        }
+
+        let launchedPID = proc.processIdentifier
+        autoCloseTask = Task { [weak self] in
+            let remainingNs = UInt64(max(1, clamped * 60 - 1)) * 1_000_000_000
+            guard (try? await Task.sleep(nanoseconds: remainingNs)) != nil else { return }
+            await self?.closeIfMatches(pid: launchedPID)
+        }
+    }
+
+    func close() {
+        closeNow()
+    }
+
+    private func closeIfMatches(pid: Int32) {
+        if process?.processIdentifier == pid {
+            closeNow()
+        }
+    }
+
+    private func cleanupDeadProcess() {
+        if let proc = process, !proc.isRunning {
+            autoCloseTask?.cancel()
+            autoCloseTask = nil
+            process = nil
+            expiresAt = nil
+        }
+    }
+
+    private func closeNow() {
+        autoCloseTask?.cancel()
+        autoCloseTask = nil
+        if let proc = process {
+            let pid = proc.processIdentifier
+            if proc.isRunning {
+                proc.terminate()
+                let deadline = Date().addingTimeInterval(0.4)
+                while proc.isRunning && Date() < deadline {
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+                if proc.isRunning {
+                    kill(pid, SIGKILL)
+                }
+            }
+        }
+        Self.setActivePID(0)
+        process = nil
+        expiresAt = nil
+    }
+
+    private func resolveCloudflaredPath() -> String? {
+        for path in ["/opt/homebrew/bin/cloudflared", "/usr/local/bin/cloudflared"] {
+            if FileManager.default.isExecutableFile(atPath: path) {
+                return path
+            }
+        }
+        return nil
+    }
 }
 
 /// Bitwarden account binding and extension storage status for a single Profile.
@@ -49,11 +202,13 @@ public enum VaultwardenService {
         return VaultwardenConfig.load(in: storage).normalizedServerURL
     }
 
-    /// Probes Vaultwarden HTTP `/alive` and checks Bitwarden pure-Swift patch state.
+    /// Probes Vaultwarden HTTP `/alive`, native Swift sync gate state, and Bitwarden patch state.
     public static func checkStatus(storage: URL?) async -> VaultwardenStatus {
         let config = storage.map { VaultwardenConfig.load(in: $0) } ?? VaultwardenConfig()
         let url = config.normalizedServerURL
         let online = await probeAlive(serverURL: url)
+        let gate = await SyncGateController.shared.state()
+        let hasToken = storage.map { VaultwardenAccountStore.tunnelToken(in: $0) != nil } ?? false
         let patch = checkPatchState(storage: storage)
         let fido2State: VaultwardenStatus.Fido2PatchState
         if !patch.extensionPresent {
@@ -65,10 +220,29 @@ public enum VaultwardenService {
         }
         return VaultwardenStatus(
             isVaultwardenOnline: online,
+            syncGate: gate,
+            hasTunnelToken: hasToken,
             fido2PatchState: fido2State,
             managedLoginPatched: patch.managedLoginPatched,
             webVaultURL: url
         )
+    }
+
+    /// Opens the built-in Cloudflare Tunnel sync gate for `minutes` minutes (auto-closes on timeout).
+    public static func openSyncGate(minutes: Int = 2, storage: URL) async throws -> String {
+        try await SyncGateController.shared.open(minutes: minutes, storage: storage)
+        return "同步闸门已开启（\(minutes) 分钟后自动关闭）。"
+    }
+
+    /// Immediately closes the built-in Cloudflare Tunnel sync gate.
+    public static func closeSyncGate() async -> String {
+        await SyncGateController.shared.close()
+        return "已立即关闭同步闸门。"
+    }
+
+    /// Synchronous cleanup hook for `NSApplicationDelegate.applicationWillTerminate`.
+    public static func terminateSyncGateOnExit() {
+        SyncGateController.terminateOnAppExit()
     }
 
     public static func checkPatchState(storage: URL?) -> BitwardenPatcher.PatchStatus {

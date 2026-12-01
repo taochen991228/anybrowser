@@ -10,6 +10,8 @@ struct VaultwardenSettingsSheet: View {
     @State private var serverURLInput = VaultwardenConfig.defaultServerURL
     @State private var unifiedPasswordInput = ""
     @State private var hasUnifiedPassword = false
+    @State private var tunnelTokenInput = ""
+    @State private var showTunnelTokenConfig = false
     @State private var busyAction: String?
     @State private var feedback: (text: String, isError: Bool)?
     @State private var showLegacyPasskeyBox = false
@@ -82,6 +84,11 @@ struct VaultwardenSettingsSheet: View {
                     color: status.isVaultwardenOnline ? WorkbenchPalette.green : WorkbenchPalette.amber
                 )
                 statusRow(
+                    title: "手机同步闸门（内置）",
+                    detail: gateDescription,
+                    color: status.syncGate.isOpen ? WorkbenchPalette.amber : WorkbenchPalette.green
+                )
+                statusRow(
                     title: "Bitwarden 扩展补丁",
                     detail: patchDescription,
                     color: patchColor
@@ -96,6 +103,24 @@ struct VaultwardenSettingsSheet: View {
                 }
                 .buttonStyle(WorkbenchButtonStyle(.neutral))
                 .disabled(!status.isVaultwardenOnline)
+
+                if status.syncGate.isOpen {
+                    Button(busyAction == "close" ? "正在关闸…" : "立即关闸") {
+                        runAction(id: "close") {
+                            await VaultwardenService.closeSyncGate()
+                        }
+                    }
+                    .buttonStyle(WorkbenchButtonStyle(.primary))
+                    .disabled(busyAction != nil)
+                } else if let storage = workbench.store?.directory {
+                    Button(busyAction == "open" ? "正在开闸…" : "开闸同步 2 分钟") {
+                        runAction(id: "open") {
+                            try await VaultwardenService.openSyncGate(minutes: 2, storage: storage)
+                        }
+                    }
+                    .buttonStyle(WorkbenchButtonStyle(.neutral))
+                    .disabled(busyAction != nil || !status.isVaultwardenOnline)
+                }
 
                 if needsPatch, let storage = workbench.store?.directory {
                     Button(busyAction == "patch" ? "正在打补丁…" : "应用扩展补丁") {
@@ -118,6 +143,21 @@ struct VaultwardenSettingsSheet: View {
                 .help("刷新状态")
                 .disabled(busyAction != nil)
             }
+
+            DisclosureGroup("Cloudflare Tunnel Token（\(status.hasTunnelToken ? "已配置" : "未配置")）", isExpanded: $showTunnelTokenConfig) {
+                HStack(spacing: 8) {
+                    SecureField("粘贴 Cloudflare Tunnel Token（仅存系统钥匙串）", text: $tunnelTokenInput)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12))
+                    Button("保存 Token") {
+                        saveTunnelToken()
+                    }
+                    .buttonStyle(WorkbenchButtonStyle(.neutral))
+                    .disabled(busyAction != nil || workbench.store == nil || tunnelTokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                .padding(.top, 6)
+            }
+            .font(.system(size: 12, weight: .medium))
 
             if let feedback {
                 if feedback.isError {
@@ -170,6 +210,17 @@ struct VaultwardenSettingsSheet: View {
         status.fido2PatchState == .unpatched || (status.fido2PatchState == .patched && !status.managedLoginPatched)
     }
 
+    private var gateDescription: String {
+        switch status.syncGate {
+        case .closed:
+            return "已关闭（零外网暴露）"
+        case .open(let remaining):
+            let mins = remaining / 60
+            let secs = remaining % 60
+            return mins > 0 ? "开启中（剩余 \(mins)m\(String(format: "%02d", secs))s）" : "开启中（剩余 \(secs)s）"
+        }
+    }
+
     private var patchDescription: String {
         switch status.fido2PatchState {
         case .extensionMissing:
@@ -204,6 +255,19 @@ struct VaultwardenSettingsSheet: View {
                 .font(.system(size: 12, design: .monospaced))
                 .foregroundColor(WorkbenchPalette.muted)
                 .lineLimit(1)
+        }
+    }
+
+    private func saveTunnelToken() {
+        guard let storage = workbench.store?.directory else { return }
+        do {
+            try VaultwardenAccountStore.saveTunnelToken(tunnelTokenInput, in: storage)
+            tunnelTokenInput = ""
+            showTunnelTokenConfig = false
+            feedback = ("已保存 Cloudflare Tunnel Token 到 macOS 系统钥匙串。", false)
+            Task { await workbench.refreshVaultwardenStatus() }
+        } catch {
+            feedback = (error.localizedDescription, true)
         }
     }
 
