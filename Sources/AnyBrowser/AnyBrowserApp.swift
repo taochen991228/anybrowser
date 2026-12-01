@@ -45,7 +45,7 @@ private struct LibraryCommands: Commands {
                 .disabled(!workbench.canWrite)
         }
         CommandGroup(replacing: .appSettings) {
-            Button("Passkey Box 账号…") { workbench.showingPasskeyBox = true }
+            Button("Vaultwarden 与通行密钥…") { workbench.showingVaultwarden = true }
                 .keyboardShortcut(",")
                 .disabled(workbench.store == nil)
         }

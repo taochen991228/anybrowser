@@ -325,13 +325,19 @@ enum IdentityShim {
         try { name = String(fn.name); } catch (e) {}
         return 'function ' + name + '() { [native code] }';
       };
-      // Passkey Box replaces these on its own schedule, so they are recognized when asked for
+      // Passkey Box and Bitwarden replace these on their own schedule (prototype or
+      // navigator.credentials own properties), so they are recognized when asked for
       // rather than at install time.
       const passkeyReplacement = (fn) => {
         if (typeof fn !== 'function') return false;
         const container = globalThis.CredentialsContainer && CredentialsContainer.prototype;
         if (container) for (const key of ['create', 'get']) {
           const descriptor = describe(container, key);
+          if (descriptor && descriptor.value === fn) return state.shaped.add(fn), true;
+        }
+        const instance = globalThis.navigator && navigator.credentials;
+        if (instance) for (const key of ['create', 'get']) {
+          const descriptor = describe(instance, key);
           if (descriptor && descriptor.value === fn) return state.shaped.add(fn), true;
         }
         const credential = globalThis.PublicKeyCredential;

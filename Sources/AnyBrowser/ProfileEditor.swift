@@ -20,7 +20,7 @@ struct ProfileEditor: View {
                 debugRow
             }
             OrganizationCard(draft: $draft, workbench: workbench)
-            IdentityCard(draft: $draft, workbench: workbench)
+            BitwardenIdentityCard(draft: $draft, workbench: workbench)
             FingerprintCard(draft: $draft, workbench: workbench)
             ProxyCard(draft: $draft, workbench: workbench)
             LaunchOptionsCard(draft: $draft, workbench: workbench)

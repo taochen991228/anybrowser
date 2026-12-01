@@ -86,6 +86,8 @@ final class Workbench: ObservableObject {
     /// The stage of a "重置且随机指纹" running for a Profile, for the buttons and progress text.
     @Published private(set) var resetPhases: [UUID: LaunchCoordinator.ResetPhase] = [:]
     @Published var showingPasskeyBox = false
+    @Published var showingVaultwarden = false
+    @Published private(set) var vaultwardenStatus: VaultwardenStatus = .offline
     @Published var showingAutomation = false
     @Published var showingBatchCreate = false
     let proxyCenter = ProxyCenter()
@@ -170,6 +172,12 @@ final class Workbench: ObservableObject {
             .store(in: &subscriptions)
         AppDelegate.workbench = self
         Task { [weak self] in await self?.extensionShelf.reload() }
+        Task { [weak self] in
+            while let self {
+                await self.refreshVaultwardenStatus()
+                try? await Task.sleep(nanoseconds: 30 * 1_000_000_000)
+            }
+        }
         // Asked once at launch; the hourly look only sends a request once the day-long answer, or
         // the hour after a failure, has run out.
         Task { [weak self] in
@@ -766,6 +774,10 @@ final class Workbench: ObservableObject {
         } catch {
             show(error)
         }
+    }
+
+    func refreshVaultwardenStatus() async {
+        vaultwardenStatus = await VaultwardenService.checkStatus(storage: store?.directory)
     }
 
     var passkeyBoxAccount: PasskeyBoxAccount? { store?.passkeyBoxAccount }

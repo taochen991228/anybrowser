@@ -7,6 +7,8 @@
 static NSImage *gDockIconImage = nil;
 static NSString *gMenuTitle = nil;
 static NSColor *gAccentColor = nil;
+static BOOL gHasSeenBrowserWindow = NO;
+static uint64_t gQuitCheckGeneration = 0;
 static const NSInteger kTopBarTag = 0x41425442;       // 'ABTB'
 static const NSInteger kRightPillTag = 0x41425042;    // 'ABPB'
 static const NSInteger kLeftPillTag = 0x41424C50;     // 'ABLP'
@@ -130,6 +132,41 @@ static void LayoutWindowBadges(NSWindow *window) {
     }
 }
 
+static BOOL IsStandardBrowserWindow(NSWindow *win) {
+    if (!win) return NO;
+    if ([win isKindOfClass:[NSPanel class]]) return NO;
+    if ([win level] != NSNormalWindowLevel) return NO;
+    NSWindowStyleMask mask = [win styleMask];
+    if ((mask & NSWindowStyleMaskTitled) == 0) return NO;
+    if ((mask & NSWindowStyleMaskClosable) == 0) return NO;
+    return YES;
+}
+
+static BOOL HasOpenBrowserWindow(void) {
+    if (!NSApp) return NO;
+    for (NSWindow *win in [NSApp windows]) {
+        if (!IsStandardBrowserWindow(win)) continue;
+        if ([win isVisible] || [win isMiniaturized]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static void ScheduleAutoQuitIfNoWindows(void) {
+    if (!gHasSeenBrowserWindow) return;
+    uint64_t generation = ++gQuitCheckGeneration;
+    // Wait briefly so tab tear-off / window recreation transitions never trigger a false quit.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (generation != gQuitCheckGeneration) return;
+        if (!NSApp) return;
+        if (!HasOpenBrowserWindow()) {
+            [NSApp terminate:nil];
+        }
+    });
+}
+
 static void ApplyAllWindowBadges(void) {
     if (!NSApp) return;
     for (NSWindow *win in [NSApp windows]) {
@@ -215,7 +252,11 @@ static void AnyBrowserDockIconInit(int argc, const char **argv) {
                      queue:[NSOperationQueue mainQueue]
                 usingBlock:^(NSNotification *note) {
                     if ([note.object isKindOfClass:[NSWindow class]]) {
-                        LayoutWindowBadges((NSWindow *)note.object);
+                        NSWindow *win = (NSWindow *)note.object;
+                        if (IsStandardBrowserWindow(win)) {
+                            gHasSeenBrowserWindow = YES;
+                        }
+                        LayoutWindowBadges(win);
                     }
                 }];
 
@@ -225,6 +266,21 @@ static void AnyBrowserDockIconInit(int argc, const char **argv) {
                 usingBlock:^(NSNotification *note) {
                     if ([note.object isKindOfClass:[NSWindow class]]) {
                         LayoutWindowBadges((NSWindow *)note.object);
+                    }
+                }];
+
+    [nc addObserverForName:NSWindowWillCloseNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification *note) {
+                    if ([note.object isKindOfClass:[NSWindow class]]) {
+                        NSWindow *win = (NSWindow *)note.object;
+                        if (IsStandardBrowserWindow(win)) {
+                            if ([win isVisible] || [win isMiniaturized]) {
+                                gHasSeenBrowserWindow = YES;
+                            }
+                            ScheduleAutoQuitIfNoWindows();
+                        }
                     }
                 }];
 }

@@ -44,7 +44,7 @@ struct LibrarySidebar: View {
             Rectangle().fill(WorkbenchPalette.rule).frame(height: 1)
             VStack(spacing: 12) {
                 libraryLinks
-                passkeyBoxFootnote
+                vaultwardenFootnote
                 engineFootnote
             }
             .padding(.horizontal, 20)
@@ -366,22 +366,36 @@ struct LibrarySidebar: View {
         .accessibilityIdentifier(identifier)
     }
 
-    private var passkeyBoxFootnote: some View {
-        Button {
-            workbench.showingPasskeyBox = true
+    private var vaultwardenFootnote: some View {
+        let status = workbench.vaultwardenStatus
+        let dotColor: Color = !status.isVaultwardenOnline
+            ? WorkbenchPalette.amber
+            : (status.syncGate.isOpen ? WorkbenchPalette.amber : WorkbenchPalette.green)
+        let summary: String = {
+            guard status.isVaultwardenOnline else { return "未运行" }
+            switch status.syncGate {
+            case .closed: return "本地在线"
+            case .open(let remaining):
+                let mins = remaining / 60
+                let secs = remaining % 60
+                return mins > 0 ? "开闸 \(mins)m\(String(format: "%02d", secs))s" : "开闸 \(secs)s"
+            }
+        }()
+        return Button {
+            workbench.showingVaultwarden = true
         } label: {
             HStack(spacing: 8) {
                 Circle()
-                    .fill(workbench.passkeyBoxAccount == nil ? WorkbenchPalette.amber : WorkbenchPalette.green)
+                    .fill(dotColor)
                     .frame(width: 6, height: 6)
                     .accessibilityHidden(true)
-                Text("Passkey Box")
+                Text("Vaultwarden")
                     .font(.system(size: 11, weight: .medium))
                     .lineLimit(1)
                 Spacer(minLength: 2)
-                Text(workbench.passkeyBoxAccount?.username ?? "未设置账号")
-                    .font(.system(size: 10))
-                    .foregroundColor(WorkbenchPalette.muted)
+                Text(summary)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(status.syncGate.isOpen ? WorkbenchPalette.amber : WorkbenchPalette.muted)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
@@ -389,8 +403,8 @@ struct LibrarySidebar: View {
         }
         .buttonStyle(.plain)
         .disabled(workbench.store == nil)
-        .help("设置各 Profile 内置 Passkey Box 使用的账号")
-        .accessibilityIdentifier("passkey-box-account")
+        .help("查看本机 Vaultwarden 状态、公网同步闸门与 Bitwarden FIDO2 静默补丁")
+        .accessibilityIdentifier("vaultwarden-status")
     }
 
     private var engineFootnote: some View {

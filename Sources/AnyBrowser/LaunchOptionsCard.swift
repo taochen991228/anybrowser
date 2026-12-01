@@ -7,6 +7,7 @@ struct LaunchOptionsCard: View {
     @Binding var draft: ProfileDraft
     @ObservedObject var workbench: Workbench
     @State private var window: WindowText
+    @State private var showLegacyPasskeyBox = false
 
     init(draft: Binding<ProfileDraft>, workbench: Workbench) {
         _draft = draft
@@ -50,11 +51,11 @@ struct LaunchOptionsCard: View {
                             identifier: "launch-window-y", numeric: true)
             }
             Divider()
-            passkeyBox
-            Divider()
             sharedExtensions
             Divider()
             extensions
+            Divider()
+            passkeyBox
             Text("除启动网址外，修改在保存并重启 Profile 后生效。")
                 .font(.system(size: 12))
                 .foregroundColor(WorkbenchPalette.muted)
@@ -112,18 +113,34 @@ struct LaunchOptionsCard: View {
     }
 
     private var passkeyBox: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Toggle("加载 Passkey Box", isOn: $draft.profile.launch.loadPasskeyBox)
-                .toggleStyle(.checkbox)
-                .font(.system(size: 12, weight: .medium))
-                .accessibilityIdentifier("launch-load-passkey-box")
-            Text(draft.profile.launch.loadPasskeyBox
-                 ? "内置的 Passkey Box 扩展用于网站的通行密钥注册和登录。不用通行密钥的 Profile 可以关闭。"
-                 : "不加载 Passkey Box：网页里没有它改写的 WebAuthn 接口；下次启动时删除这个 Profile 的扩展副本和其中的账号配置。")
-                .font(.system(size: 12))
-                .foregroundColor(WorkbenchPalette.muted)
-                .fixedSize(horizontal: false, vertical: true)
+        let hasBitwarden = draft.profile.launch.sharedExtensions.contains(SharedExtensions.bitwardenName)
+        return DisclosureGroup("兼容选项：内置 Passkey Box", isExpanded: Binding(
+            get: { showLegacyPasskeyBox || draft.profile.launch.loadPasskeyBox },
+            set: { showLegacyPasskeyBox = $0 }
+        )) {
+            VStack(alignment: .leading, spacing: 6) {
+                Toggle("加载 Passkey Box", isOn: $draft.profile.launch.loadPasskeyBox)
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 12, weight: .medium))
+                    .accessibilityIdentifier("launch-load-passkey-box")
+                if draft.profile.launch.loadPasskeyBox && hasBitwarden {
+                    Label("同时启用 Bitwarden 与 Passkey Box 会互相抢占网页的 WebAuthn（navigator.credentials）接口，建议关闭 Passkey Box。",
+                          systemImage: "exclamationmark.triangle")
+                        .font(.system(size: 12))
+                        .foregroundColor(WorkbenchPalette.amber)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text(draft.profile.launch.loadPasskeyBox
+                         ? "旧版内置 Passkey Box 扩展已开启。推荐使用共享 Bitwarden 扩展替代。"
+                         : "已关闭内置 Passkey Box（默认使用共享 Bitwarden 扩展接管通行密钥）。")
+                        .font(.system(size: 12))
+                        .foregroundColor(WorkbenchPalette.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(.top, 6)
         }
+        .font(.system(size: 12, weight: .medium))
     }
 
     /// Extensions from the shared library this Profile loads, in the order they were ticked.
@@ -156,6 +173,12 @@ struct LaunchOptionsCard: View {
                         HStack(spacing: 4) {
                             Text(entry.name)
                                 .lineLimit(1)
+                            if entry.name == SharedExtensions.bitwardenName {
+                                let patched = workbench.vaultwardenStatus.fido2PatchState == .patched
+                                Text(patched ? "静默 FIDO2" : "原版")
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundColor(patched ? WorkbenchPalette.green : WorkbenchPalette.amber)
+                            }
                             if let order = picked.firstIndex(of: entry.name), picked.count > 1 {
                                 Text(verbatim: "#\(order + 1)")
                                     .font(.system(size: 10, design: .monospaced))
