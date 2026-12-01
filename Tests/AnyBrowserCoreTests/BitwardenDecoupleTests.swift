@@ -58,7 +58,7 @@ final class BitwardenDecoupleTests: XCTestCase {
         function x(){convertAddLoginQueueMessageToCipherView(e){const a=new UriV;a.uri=e;const b=new LogV;b.u=1;const c=new CipV;return c.x=1,c.type=CType.Login}}
         pickCredential(e){return fn(this,arguments,void 0,function*({cipherIds:a,userVerification:b,assumeUserPresence:c,masterPasswordRepromptRequired:d}){if(c&&1===a.length&&!d)return{cipherId:a[0],userVerified:b};return null})}
         makeCredential(e){const r=yield s.confirmNewCredential({credentialName:p.rpEntity.name,userName:p.userEntity.name,userHandle:u.arrayToString(p.userEntity.id),userVerification:p.requireUserVerification,rpId:p.rpEntity.id});const id=yield Re(this.accountService.activeAccount$.pipe(mh));}
-        bootstrap(){yield this.migrationRunner.run();const n=yield Re(this.accountService.accounts$),a=Object.keys(n);return a}
+        bootstrap(){yield this.migrationRunner.run();const n=yield Re(this.accountService.accounts$),a=Object.keys(n);yield this.tokenService.cleanupTokenStorage(a),yield this.ipcContentScriptManagerService.init(),yield this.ipcService.init(),yield this.sharedUnlockPeerService.start();return a}
         """
         try Data(fixture.utf8).write(to: bgURL)
 
@@ -92,7 +92,7 @@ final class BitwardenDecoupleTests: XCTestCase {
         function x(){convertAddLoginQueueMessageToCipherView(e){const a=new UriV;a.uri=e;const b=new LogV;b.u=1;const c=new CipV;return c.x=1,c.type=CType.Login}}
         pickCredential(e){return fn(this,arguments,void 0,function*({cipherIds:a,userVerification:b,assumeUserPresence:c,masterPasswordRepromptRequired:d}){if(c&&1===a.length&&!d)return{cipherId:a[0],userVerified:b};return null})}
         makeCredential(e){const r=yield s.confirmNewCredential({credentialName:p.rpEntity.name,userName:p.userEntity.name,userHandle:u.arrayToString(p.userEntity.id),userVerification:p.requireUserVerification,rpId:p.rpEntity.id});const id=yield Re(this.accountService.activeAccount$.pipe(mh));}
-        bootstrap(){yield this.migrationRunner.run();const n=yield Re(this.accountService.accounts$),a=Object.keys(n);return a}
+        bootstrap(){yield this.migrationRunner.run();const n=yield Re(this.accountService.accounts$),a=Object.keys(n);yield this.tokenService.cleanupTokenStorage(a),yield this.ipcContentScriptManagerService.init(),yield this.ipcService.init(),yield this.sharedUnlockPeerService.start();return a}
         """
         try Data(fixture.utf8).write(to: sharedDir.appendingPathComponent("background.js"))
 
