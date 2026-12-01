@@ -28,6 +28,19 @@ struct Workspace: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(WorkbenchPalette.workspace)
+            .overlay(alignment: .bottomTrailing) {
+                floatingNoticeToast
+            }
+            .task(id: workbench.notice?.text) {
+                guard let current = workbench.notice, !current.isError, current.action == nil else { return }
+                let text = current.text
+                guard (try? await Task.sleep(nanoseconds: 3_500_000_000)) != nil else { return }
+                if workbench.notice?.text == text && workbench.notice?.isError == false {
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        workbench.notice = nil
+                    }
+                }
+            }
         }
         .foregroundColor(WorkbenchPalette.ink)
         .alert("保存当前编辑？", isPresented: showNavigationAlert, presenting: workbench.pendingDestination) { destination in
@@ -250,18 +263,14 @@ struct Workspace: View {
         }
     }
 
-    /// Notices stay in view above the form, so a failed save at the bottom of the page shows.
+    /// Only persistent form-level conflicts / engine errors stay pinned above the form;
+    /// transient action notices float as a non-intrusive toast in the bottom-right corner.
     @ViewBuilder private func banners(for id: UUID) -> some View {
-        let state = workbench.state(for: id)
-        let notice = workbench.notice.flatMap { !$0.isError || state != .failed($0.text) ? $0 : nil }
         let external = workbench.externalChange.flatMap { $0.id == id ? $0 : nil }
-        if notice != nil || external != nil || workbench.engineError != nil {
+        if external != nil || workbench.engineError != nil {
             VStack(alignment: .leading, spacing: 8) {
                 if let external {
                     externalChangeBanner(external)
-                }
-                if let notice {
-                    message(notice.text, error: notice.isError, dismissible: true, action: notice.action)
                 }
                 if let engineError = workbench.engineError {
                     message(engineError, error: true, dismissible: false)
@@ -269,8 +278,33 @@ struct Workspace: View {
             }
             .padding(.horizontal, 28)
             .padding(.top, 14)
+            .padding(.bottom, 6)
             .frame(maxWidth: 1000)
             .frame(maxWidth: .infinity)
+        }
+    }
+
+    @ViewBuilder private var floatingNoticeToast: some View {
+        let activeID = workbench.draft?.profile.id
+        let state = activeID.map { workbench.state(for: $0) }
+        let notice: Workbench.Notice? = workbench.notice.flatMap { current in
+            if let state, current.isError, state == .failed(current.text) { return nil }
+            return current
+        }
+        if let notice {
+            message(notice.text, error: notice.isError, dismissible: true, action: notice.action)
+                .frame(maxWidth: 400, alignment: .leading)
+                .overlay {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(
+                            notice.isError ? WorkbenchPalette.danger.opacity(0.35) : WorkbenchPalette.strongRule,
+                            lineWidth: 1
+                        )
+                }
+                .shadow(color: .black.opacity(0.14), radius: 12, y: 4)
+                .padding(.trailing, 24)
+                .padding(.bottom, workbench.draft != nil ? 64 : 24)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
         }
     }
 
