@@ -15,9 +15,12 @@ struct RelayReceipt: Codable, Equatable {
         digest(ProxyChain(hops: [endpoint]), guardSettings: ProxyGuardSettings(enabled: false, blockPrivateNetworks: false))
     }
 
-    static func digest(_ chain: ProxyChain, guardSettings: ProxyGuardSettings = ProxyGuardSettings(enabled: false, blockPrivateNetworks: false)) -> String {
+    static func digest(_ chain: ProxyChain, guardSettings: ProxyGuardSettings = ProxyGuardSettings(enabled: false, blockPrivateNetworks: false),
+                       dohURL: String = "") -> String {
         let suffix = guardSettings.enabled ? "|guard:\(guardSettings.blockPrivateNetworks ? "priv" : "open")" : ""
-        return SHA256.hash(data: Data((chain.key + suffix).utf8)).map { String(format: "%02x", $0) }.joined()
+        let dns = dohURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dnsSuffix = dns.isEmpty ? "" : "|doh:\(dns)"
+        return SHA256.hash(data: Data((chain.key + suffix + dnsSuffix).utf8)).map { String(format: "%02x", $0) }.joined()
     }
 }
 
@@ -115,7 +118,8 @@ extension BrowserRuntime {
             await stopSharedRelay(for: id)
             return nil
         }
-        let digest = RelayReceipt.digest(chain, guardSettings: profile.proxyGuard)
+        let dohURL = profile.proxyDNS.trimmingCharacters(in: .whitespacesAndNewlines)
+        let digest = RelayReceipt.digest(chain, guardSettings: profile.proxyGuard, dohURL: dohURL)
         if let existing = sharedRelays[id], existing.process.isRunning,
            existing.port == sharedPort, existing.upstreamDigest == digest,
            ProcessInspection.hasLoopbackDebugListener(pid: existing.receipt.pid, port: sharedPort) {
@@ -168,6 +172,9 @@ extension BrowserRuntime {
             configuration["gateClosed"] = true
             configuration["gateReason"] = "等待首次出口 IP 验证"
             configuration["blockPrivateNetworks"] = profile.proxyGuard.blockPrivateNetworks
+        }
+        if !dohURL.isEmpty {
+            configuration["dohURL"] = dohURL
         }
         let line = String(decoding: try JSONSerialization.data(withJSONObject: configuration), as: UTF8.self) + "\n"
         var receipt: RelayReceipt?
@@ -224,6 +231,7 @@ extension BrowserRuntime {
     /// Starts the Profile's relay to `chain` and waits until it listens. Its output joins the
     /// browser's launch log. Fails without leaving a process behind.
     func startRelay(to chain: ProxyChain, guardSettings: ProxyGuardSettings = ProxyGuardSettings(enabled: false, blockPrivateNetworks: false),
+                    dohURL: String = "",
                     directory: URL, output: Pipe, log: LaunchLog) async throws -> RelayLaunch {
         guard let executable = engine.relayExecutable else {
             throw BrowserRuntimeError.message(chain.isChained
@@ -265,6 +273,10 @@ extension BrowserRuntime {
             configuration["gateReason"] = "等待首次出口 IP 验证"
             configuration["blockPrivateNetworks"] = guardSettings.blockPrivateNetworks
         }
+        let cleanDoH = dohURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanDoH.isEmpty {
+            configuration["dohURL"] = cleanDoH
+        }
         let line = String(decoding: try JSONSerialization.data(withJSONObject: configuration), as: UTF8.self) + "\n"
         var receipt: RelayReceipt?
         if writer >= 0, RelayLaunch.write(line, to: writer) {
@@ -272,7 +284,7 @@ extension BrowserRuntime {
                 if let port = readPort(portFile), ProcessInspection.hasLoopbackDebugListener(pid: helper.processIdentifier, port: port),
                    let stamp = ProcessStamp.read(helper.processIdentifier) {
                     receipt = RelayReceipt(pid: helper.processIdentifier, stamp: stamp, port: port,
-                                           upstream: RelayReceipt.digest(chain, guardSettings: guardSettings))
+                                           upstream: RelayReceipt.digest(chain, guardSettings: guardSettings, dohURL: cleanDoH))
                 }
                 return receipt != nil || !helper.isRunning
             }

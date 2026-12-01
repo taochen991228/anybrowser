@@ -154,6 +154,7 @@ public final class LaunchCoordinator: ObservableObject {
         if launched.fingerprint != stored.fingerprint || launched.proxy != stored.proxy
             || launched.transitProxies != stored.transitProxies
             || launched.sharedProxyPort != stored.sharedProxyPort
+            || launched.proxyDNS != stored.proxyDNS
             || launched.proxyGuard.enabled != stored.proxyGuard.enabled
             || launched.proxyGuard.blockPrivateNetworks != stored.proxyGuard.blockPrivateNetworks
             || startedOptions != storedOptions {
@@ -356,13 +357,12 @@ public final class LaunchCoordinator: ObservableObject {
             }
         }
         for profile in activeProfiles where desiredIDs.contains(profile.id) {
-            let wasRunning = runtime.hasSharedRelay(for: profile.id)
-            let oldPort = runtime.sharedRelayPort(for: profile.id)
+            let oldPID = runtime.sharedRelays[profile.id]?.receipt.pid
             do {
-                _ = try await runtime.ensureSharedRelay(for: profile)
-                let portChanged = oldPort != profile.sharedProxyPort
+                let receipt = try await runtime.ensureSharedRelay(for: profile)
+                let relayRestarted = receipt?.pid != oldPID
                 if profile.proxyGuard.enabled {
-                    let needsArm = !wasRunning || portChanged || gateStatuses[profile.id] == nil
+                    let needsArm = relayRestarted || gateStatuses[profile.id] == nil
                         || gateStatuses[profile.id] == .unprotected
                     if needsArm {
                         _ = await verifyAndArmGateOnLaunch(for: profile.id)

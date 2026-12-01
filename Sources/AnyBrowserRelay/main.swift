@@ -45,6 +45,7 @@ struct Configuration: Decodable {
     var gateClosed: Bool?
     var gateReason: String?
     var blockPrivateNetworks: Bool?
+    var dohURL: String?
 }
 
 let usage = "用法：AnyBrowserRelay --config <文件|-> --port-file <文件> [--listen-port <端口>] [--watch-pid <pid>] [--follow <资料目录>]"
@@ -132,7 +133,8 @@ do {
     relay = try ProxyRelay(chain: hops, connectTimeout: timeout,
                            initialGateOpen: !(configuration.gateClosed ?? false),
                            initialGateReason: configuration.gateReason ?? "等待出口 IP 验证",
-                           blockPrivateNetworks: configuration.blockPrivateNetworks ?? false)
+                           blockPrivateNetworks: configuration.blockPrivateNetworks ?? false,
+                           dohURL: configuration.dohURL)
 } catch {
     fail(.config, error.localizedDescription)
 }

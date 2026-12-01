@@ -352,12 +352,14 @@ public final class BrowserRuntime: ObservableObject {
             var relay: RelayLaunch?
             var sharedRelayReceipt: RelayReceipt?
             if let chain = try ProxyChain.parse(proxy: profile.proxy, transitProxies: profile.transitProxies),
-               chain.needsRelay || profile.proxyGuard.enabled || profile.sharedProxyPort != nil {
+               chain.needsRelay || profile.proxyGuard.enabled || profile.sharedProxyPort != nil
+                || !profile.proxyDNS.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 do {
                     if profile.sharedProxyPort != nil {
                         sharedRelayReceipt = try await ensureSharedRelay(for: profile)
                     } else {
                         relay = try await startRelay(to: chain, guardSettings: profile.proxyGuard,
+                                                     dohURL: profile.proxyDNS,
                                                      directory: directory, output: output, log: log)
                     }
                 } catch {

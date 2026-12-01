@@ -175,6 +175,9 @@ public struct BrowserProfile: Identifiable, Codable, Equatable, Sendable {
     /// Optional fixed local HTTP proxy port (127.0.0.1:<port>) shared persistently with external
     /// tools such as Magpie or Claude Code, and reused by this Profile's browser.
     public var sharedProxyPort: Int?
+    /// Optional IP-literal DNS-over-HTTPS URL (e.g. `https://101.101.101.101/dns-query`) queried
+    /// inside the proxy chain by `AnyBrowserRelay` to avoid upstream proxy DNS geo-mismatch.
+    public var proxyDNS: String
     /// Free-form group shown in the sidebar; empty means ungrouped.
     public var group: String
     public var notes: String
@@ -193,7 +196,7 @@ public struct BrowserProfile: Identifiable, Codable, Equatable, Sendable {
     public init(id: UUID = UUID(), name: String, port: Int, fingerprint: FingerprintSettings,
                 proxy: String = BrowserProfile.defaultProxy, transitProxies: [String] = [],
                 transitProxy: String = "", proxyGuard: ProxyGuardSettings = ProxyGuardSettings(),
-                sharedProxyPort: Int? = nil,
+                sharedProxyPort: Int? = nil, proxyDNS: String = "",
                 group: String = "", notes: String = "",
                 passkeyBox: PasskeyBoxAccount? = nil, launch: LaunchOptions = LaunchOptions(),
                 tags: [String] = [], accountStatus: AccountStatus? = nil,
@@ -207,6 +210,7 @@ public struct BrowserProfile: Identifiable, Codable, Equatable, Sendable {
         self.transitProxies = !transitProxies.isEmpty ? transitProxies : (legacy.isEmpty ? [] : [legacy])
         self.proxyGuard = proxyGuard
         self.sharedProxyPort = sharedProxyPort
+        self.proxyDNS = proxyDNS
         self.group = group
         self.notes = notes
         self.passkeyBox = passkeyBox
@@ -217,7 +221,7 @@ public struct BrowserProfile: Identifiable, Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, port, fingerprint, proxy, transitProxies, transitProxy, proxyGuard, sharedProxyPort
+        case id, name, port, fingerprint, proxy, transitProxies, transitProxy, proxyGuard, sharedProxyPort, proxyDNS
         case group, notes, passkeyBox, launch, tags, accountStatus, deviceIdentity
     }
 
@@ -238,6 +242,7 @@ public struct BrowserProfile: Identifiable, Codable, Equatable, Sendable {
         }
         proxyGuard = try data.decodeIfPresent(ProxyGuardSettings.self, forKey: .proxyGuard) ?? ProxyGuardSettings()
         sharedProxyPort = try data.decodeIfPresent(Int.self, forKey: .sharedProxyPort)
+        proxyDNS = try data.decodeIfPresent(String.self, forKey: .proxyDNS) ?? ""
         group = try data.decodeIfPresent(String.self, forKey: .group) ?? ""
         notes = try data.decodeIfPresent(String.self, forKey: .notes) ?? ""
         passkeyBox = try data.decodeIfPresent(PasskeyBoxAccount.self, forKey: .passkeyBox)
@@ -258,6 +263,9 @@ public struct BrowserProfile: Identifiable, Codable, Equatable, Sendable {
         try container.encode(transitProxies, forKey: .transitProxies)
         try container.encode(proxyGuard, forKey: .proxyGuard)
         try container.encodeIfPresent(sharedProxyPort, forKey: .sharedProxyPort)
+        if !proxyDNS.isEmpty {
+            try container.encode(proxyDNS, forKey: .proxyDNS)
+        }
         try container.encode(group, forKey: .group)
         try container.encode(notes, forKey: .notes)
         try container.encodeIfPresent(passkeyBox, forKey: .passkeyBox)
@@ -284,6 +292,7 @@ public struct BrowserProfile: Identifiable, Codable, Equatable, Sendable {
     public var requiresRelay: Bool {
         guard let chain = try? proxyChain() else { return false }
         return chain.needsRelay || proxyGuard.enabled || sharedProxyPort != nil
+            || !proxyDNS.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 }
 
@@ -376,6 +385,14 @@ extension BrowserProfile {
                 throw ProfileError.invalid("共享代理端口不能与调试端口 \(result.port) 相同。")
             }
         }
+        result.proxyDNS = proxyDNS.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !result.proxyDNS.isEmpty {
+            guard let url = URL(string: result.proxyDNS),
+                  url.scheme?.lowercased() == "https",
+                  let host = url.host, DoHResolver.isIPLiteral(host) else {
+                throw ProfileError.invalid("链内 DoH 地址须为纯 IP 的 https:// 地址（例如 https://101.101.101.101/dns-query）。")
+            }
+        }
         result.group = group.trimmingCharacters(in: .whitespacesAndNewlines)
         guard result.group.count <= 40, result.group.unicodeScalars.count <= 320,
               !result.group.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
@@ -406,7 +423,8 @@ extension BrowserProfile {
         ]
         if let chain = try? ProxyChain.parse(proxy: proxy, transitProxies: transitProxies) {
             // The relay looks like a proxy without sign-in, and keeps host names for the upstream to resolve.
-            if (chain.needsRelay || proxyGuard.enabled || sharedProxyPort != nil), let relayPort {
+            if (chain.needsRelay || proxyGuard.enabled || sharedProxyPort != nil
+                || !proxyDNS.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty), let relayPort {
                 arguments.append("--proxy-server=http://127.0.0.1:\(relayPort)")
             } else {
                 arguments.append("--proxy-server=\(chain.exit.server)")

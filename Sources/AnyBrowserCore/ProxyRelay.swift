@@ -61,6 +61,8 @@ public final class ProxyRelay: @unchecked Sendable {
     public let connectTimeout: TimeInterval
     /// When true, blocks requests targeting loopback, private LAN, link-local and reserved addresses.
     public let blockPrivateNetworks: Bool
+    /// Optional in-chain DoH resolver (IP-literal HTTPS endpoint) to prevent upstream proxy DNS leaks.
+    var dohResolver: DoHResolver?
     /// Called on a relay queue for every failed connection, with the destination it was for.
     public var failureHandler: (@Sendable (Failure, String) -> Void)?
 
@@ -90,7 +92,7 @@ public final class ProxyRelay: @unchecked Sendable {
     /// be http or socks5 and are tunnelled through the previous hop).
     public init(chain: [ProxyEndpoint], connectTimeout: TimeInterval = 15,
                 initialGateOpen: Bool = true, initialGateReason: String = "等待出口 IP 验证",
-                blockPrivateNetworks: Bool = false) throws {
+                blockPrivateNetworks: Bool = false, dohURL: String? = nil) throws {
         guard !chain.isEmpty else {
             throw ProfileError.invalid("代理链不能为空。")
         }
@@ -111,6 +113,13 @@ public final class ProxyRelay: @unchecked Sendable {
         self.connectTimeout = connectTimeout
         self.blockPrivateNetworks = blockPrivateNetworks
         self.gateState = initialGateOpen ? .open(until: nil) : .closed(reason: initialGateReason)
+        if let dohURL, !dohURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            guard let resolver = DoHResolver(urlString: dohURL, timeout: min(connectTimeout, 10),
+                                             proxyPortProvider: { [weak self] in self?.port }) else {
+                throw ProfileError.invalid("链内 DoH 地址无效，须为纯 IP 的 https:// 地址（如 https://101.101.101.101/dns-query）。")
+            }
+            self.dohResolver = resolver
+        }
     }
 
     deinit {
@@ -449,6 +458,28 @@ private final class Session {
         }
         if relay.blockPrivateNetworks, PrivateAddressGuard.isBlocked(host: destinationHost) {
             return respond(403, "已拦截对本机或局域网地址 \(destinationHost) 的访问。")
+        }
+        if let doh = relay.dohResolver, !DoHResolver.isIPLiteral(destinationHost) {
+            doh.resolveIPv4(destinationHost) { [self] resolvedIP in
+                queue.async { [self] in
+                    guard active else { return }
+                    guard let resolvedIP else {
+                        return respond(502, "链内 DoH 解析 \(destinationHost) 失败，已阻断以防止 DNS 泄露。")
+                    }
+                    if relay.blockPrivateNetworks, PrivateAddressGuard.isBlocked(host: resolvedIP) {
+                        return respond(403, "已拦截对私网解析结果 \(resolvedIP) 的访问。")
+                    }
+                    let rewritten: Request
+                    switch request {
+                    case let .connect(_, port, headers):
+                        rewritten = .connect(host: resolvedIP, port: port, headers: headers)
+                    case let .forward(_, port, head):
+                        rewritten = .forward(host: resolvedIP, port: port, head: head)
+                    }
+                    connectUpstream(for: rewritten)
+                }
+            }
+            return
         }
         connectUpstream(for: request)
     }

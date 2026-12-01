@@ -618,6 +618,24 @@ struct ProxyCard: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Divider()
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("链内 DoH（防 DNS 跨区泄露）")
+                        .font(.system(size: 12, weight: .semibold))
+                    Picker("链内 DoH", selection: $draft.profile.proxyDNS) {
+                        Text("跟随落地机默认 DNS").tag("")
+                        Text("🇹🇼 台湾 TWNIC Quad101 (101.101.101.101)").tag("https://101.101.101.101/dns-query")
+                        Text("🇸🇬/🇺🇸 Cloudflare DoH (1.1.1.1)").tag("https://1.1.1.1/dns-query")
+                        Text("🇸🇬/🇺🇸 Google DoH (8.8.8.8)").tag("https://8.8.8.8/dns-query")
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .accessibilityIdentifier("proxy-doh-picker")
+                    Text("开启后由代理中继在链内用纯 IP DoH 解析域名，彻底绕开代理商本地 DNS（如台湾代理飘香港）。")
+                        .font(.system(size: 11))
+                        .foregroundColor(WorkbenchPalette.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Divider()
             }
 
             VStack(alignment: .leading, spacing: 8) {
