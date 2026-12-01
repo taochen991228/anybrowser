@@ -34,6 +34,7 @@ public struct BitwardenManagedConfig: Codable, Equatable, Sendable {
 public enum BitwardenPatcher {
     public static let fido2Marker = "/* ANYBROWSER_FIDO2_SILENT_PATCH_V1 */"
     public static let managedLoginMarker = "/* ANYBROWSER_MANAGED_LOGIN_PATCH_V1 */"
+    public static let loopbackHttpMarker = "/* ANYBROWSER_LOOPBACK_HTTP_PATCH_V1 */"
 
     public struct PatchStatus: Equatable, Sendable {
         public var fido2Patched: Bool
@@ -73,31 +74,55 @@ public enum BitwardenPatcher {
         var code = try String(contentsOf: bgURL, encoding: .utf8)
         let hadFido2 = code.contains(fido2Marker)
         let hadManaged = code.contains(managedLoginMarker)
-        if hadFido2 && hadManaged {
-            return PatchStatus(fido2Patched: true, managedLoginPatched: true, extensionPresent: true)
+        let hadLoopbackBg = code.contains(loopbackHttpMarker)
+
+        if !(hadFido2 && hadManaged && hadLoopbackBg) {
+            if !FileManager.default.fileExists(atPath: backupURL.path) {
+                try? FileManager.default.copyItem(at: bgURL, to: backupURL)
+            }
+
+            var prefixMarkers = ""
+            if !hadFido2 {
+                code = try applyFido2SilentPatch(to: code)
+                prefixMarkers += fido2Marker + "\n"
+            }
+            if !hadManaged {
+                code = try applyManagedLoginPatch(to: code)
+                prefixMarkers += managedLoginMarker + "\n"
+            }
+            if !hadLoopbackBg {
+                code = applyLoopbackHttpPatch(to: code)
+                prefixMarkers += loopbackHttpMarker + "\n"
+            }
+
+            let finalCode = prefixMarkers + code
+            try PrivateFile.update(
+                Data(finalCode.utf8),
+                at: bgURL,
+                stagingIn: extensionDirectory,
+                failure: "无法写入 Bitwarden 扩展补丁。"
+            )
         }
 
-        if !FileManager.default.fileExists(atPath: backupURL.path) {
-            try? FileManager.default.copyItem(at: bgURL, to: backupURL)
+        // Also allow loopback http://127.0.0.1 & http://localhost in popup/main.js so the popup
+        // can talk directly to local Vaultwarden without requiring HTTPS or an open public tunnel.
+        let popupURL = extensionDirectory.appendingPathComponent("popup/main.js")
+        if FileManager.default.fileExists(atPath: popupURL.path),
+           let popupCode = try? String(contentsOf: popupURL, encoding: .utf8),
+           !popupCode.contains(loopbackHttpMarker) {
+            let popupBackup = extensionDirectory.appendingPathComponent("popup/main.js.orig")
+            if !FileManager.default.fileExists(atPath: popupBackup.path) {
+                try? FileManager.default.copyItem(at: popupURL, to: popupBackup)
+            }
+            let patchedPopup = loopbackHttpMarker + "\n" + applyLoopbackHttpPatch(to: popupCode)
+            try? PrivateFile.update(
+                Data(patchedPopup.utf8),
+                at: popupURL,
+                stagingIn: extensionDirectory.appendingPathComponent("popup", isDirectory: true),
+                failure: ""
+            )
         }
 
-        var prefixMarkers = ""
-        if !hadFido2 {
-            code = try applyFido2SilentPatch(to: code)
-            prefixMarkers += fido2Marker + "\n"
-        }
-        if !hadManaged {
-            code = try applyManagedLoginPatch(to: code)
-            prefixMarkers += managedLoginMarker + "\n"
-        }
-
-        let finalCode = prefixMarkers + code
-        try PrivateFile.update(
-            Data(finalCode.utf8),
-            at: bgURL,
-            stagingIn: extensionDirectory,
-            failure: "无法写入 Bitwarden 扩展补丁。"
-        )
         return PatchStatus(fido2Patched: true, managedLoginPatched: true, extensionPresent: true)
     }
 
@@ -196,12 +221,26 @@ public enum BitwardenPatcher {
         // Uses Bitwarden's own native services on `this` to sign in & unlock from managed-config.json
         // only when no account exists yet in chrome.storage.local. Runs right after ipcService.init().
         let helper = """
-        let \(accountsVar)=yield \(firstValueFromFn)(this.accountService.accounts$), \(keysVar)=Object.keys(\(accountsVar));yield this.tokenService.cleanupTokenStorage(\(keysVar)),yield this.ipcContentScriptManagerService.init(),yield this.ipcService.init(),yield this.sharedUnlockPeerService.start();if(0===\(keysVar).length){yield(async()=>{try{const _r=await fetch(chrome.runtime.getURL("managed-config.json"));if(!_r.ok)return;const _c=await _r.json();if(!_c||!_c.serverUrl||!_c.email||!_c.password)return;const _base=String(_c.serverUrl).replace(/\\/+$/,"");const _email=String(_c.email).trim().toLowerCase();const _pw=String(_c.password);const _pre=await fetch(_base+"/identity/accounts/prelogin",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({email:_email})});if(!_pre.ok)return;const _pj=await _pre.json();const _kdf=_pj.kdf??_pj.Kdf??0;const _iters=_pj.kdfIterations??_pj.KdfIterations??600000;if(_kdf!==0)return;const _enc=new TextEncoder();const _km=await crypto.subtle.importKey("raw",_enc.encode(_pw),"PBKDF2",!1,["deriveBits"]);const _mk=new Uint8Array(await crypto.subtle.deriveBits({name:"PBKDF2",salt:_enc.encode(_email),iterations:_iters,hash:"SHA-256"},_km,256));const _km2=await crypto.subtle.importKey("raw",_mk,"PBKDF2",!1,["deriveBits"]);const _hb=new Uint8Array(await crypto.subtle.deriveBits({name:"PBKDF2",salt:_enc.encode(_pw),iterations:1,hash:"SHA-256"},_km2,256));let _bs="";for(let i=0;i<_hb.length;i++)_bs+=String.fromCharCode(_hb[i]);const _mph=btoa(_bs);const _appId=await this.appIdService.getAppId();const _form=new URLSearchParams({scope:"api offline_access",client_id:"browser",deviceType:"2",deviceIdentifier:_appId,deviceName:"chrome",grant_type:"password",username:_email,password:_mph});const _tr=await fetch(_base+"/identity/connect/token",{method:"POST",headers:{"Content-Type":"application/x-www-form-urlencoded"},body:_form.toString()});if(!_tr.ok)return;const _tj=await _tr.json();if(!_tj.access_token||!_tj.Key||!_tj.PrivateKey)return;const _jp=_tj.access_token.split(".")[1].replace(/-/g,"+").replace(/_/g,"/");const _uid=JSON.parse(atob(_jp+"=".repeat((4-_jp.length%4)%4))).sub;if(!_uid)return;await this.environmentService.setEnvironment("Self-hosted",{base:_base});await this.accountService.addAccount(_uid,{name:_c.name||_email.split("@")[0],email:_email,emailVerified:!0});await this.environmentService.seedUserEnvironment(_uid);await this.kdfConfigService.setKdfConfig(_uid,{kdfType:_kdf,iterations:_iters,toSdkConfig:()=>({pBKDF2:{iterations:_iters}})});await this.accountCryptographicStateService.setAccountCryptographicState({V1:{private_key:_tj.PrivateKey}},_uid);await this.masterPasswordService.setMasterPasswordUnlockData({toJSON:()=>({salt:_email,kdf:{kdfType:_kdf,iterations:_iters},masterKeyWrappedUserKey:_tj.Key})},_uid);await this.tokenService.setTokens(_tj.access_token,"lock",_c.vaultTimeout||"never",_tj.refresh_token||null,null);await this.vaultTimeoutSettingsService.setVaultTimeout(_uid,_c.vaultTimeout||"never");await this.vaultTimeoutSettingsService.setVaultTimeoutAction(_uid,"lock");await this.accountService.switchAccount(_uid);await this.unlockService.unlockWithMasterPassword(_uid,_pw);if(_c.locale)await this.i18nService.setLocale(_c.locale);\(accountsVar)=await \(firstValueFromFn)(this.accountService.accounts$);\(keysVar)=Object.keys(\(accountsVar));}catch(_e){self.__abManagedLoginError=String((_e&&_e.stack)||_e);this.logService&&this.logService.warning("[AnyBrowserManagedLogin] Auto-login skipped: "+_e)}})();}
+        let \(accountsVar)=yield \(firstValueFromFn)(this.accountService.accounts$), \(keysVar)=Object.keys(\(accountsVar));yield this.tokenService.cleanupTokenStorage(\(keysVar)),yield this.ipcContentScriptManagerService.init(),yield this.ipcService.init(),yield this.sharedUnlockPeerService.start();if(0===\(keysVar).length){yield(async()=>{try{const _r=await fetch(chrome.runtime.getURL("managed-config.json"));if(!_r.ok)return;const _c=await _r.json();if(!_c||!_c.serverUrl||!_c.email||!_c.password)return;const _base=String(_c.serverUrl).replace(/\\/+$/,"");const _email=String(_c.email).trim().toLowerCase();const _pw=String(_c.password);const _pre=await fetch(_base+"/identity/accounts/prelogin",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({email:_email})});if(!_pre.ok)return;const _pj=await _pre.json();const _kdf=_pj.kdf??_pj.Kdf??0;const _iters=_pj.kdfIterations??_pj.KdfIterations??600000;if(_kdf!==0)return;const _enc=new TextEncoder();const _km=await crypto.subtle.importKey("raw",_enc.encode(_pw),"PBKDF2",!1,["deriveBits"]);const _mk=new Uint8Array(await crypto.subtle.deriveBits({name:"PBKDF2",salt:_enc.encode(_email),iterations:_iters,hash:"SHA-256"},_km,256));const _km2=await crypto.subtle.importKey("raw",_mk,"PBKDF2",!1,["deriveBits"]);const _hb=new Uint8Array(await crypto.subtle.deriveBits({name:"PBKDF2",salt:_enc.encode(_pw),iterations:1,hash:"SHA-256"},_km2,256));let _bs="";for(let i=0;i<_hb.length;i++)_bs+=String.fromCharCode(_hb[i]);const _mph=btoa(_bs);const _appId=await this.appIdService.getAppId();const _form=new URLSearchParams({scope:"api offline_access",client_id:"browser",deviceType:"2",deviceIdentifier:_appId,deviceName:"chrome",grant_type:"password",username:_email,password:_mph});const _tr=await fetch(_base+"/identity/connect/token",{method:"POST",headers:{"Content-Type":"application/x-www-form-urlencoded"},body:_form.toString()});if(!_tr.ok)return;const _tj=await _tr.json();if(!_tj.access_token||!_tj.Key||!_tj.PrivateKey)return;const _jp=_tj.access_token.split(".")[1].replace(/-/g,"+").replace(/_/g,"/");const _uid=JSON.parse(atob(_jp+"=".repeat((4-_jp.length%4)%4))).sub;if(!_uid)return;await this.environmentService.setEnvironment("Self-hosted",{base:_base});await this.accountService.addAccount(_uid,{name:_c.name||_email.split("@")[0],email:_email,emailVerified:!0});await this.environmentService.seedUserEnvironment(_uid);await this.kdfConfigService.setKdfConfig(_uid,{kdfType:_kdf,iterations:_iters,toSdkConfig:()=>({pBKDF2:{iterations:_iters}})});await this.accountCryptographicStateService.setAccountCryptographicState({V1:{private_key:_tj.PrivateKey}},_uid);await this.masterPasswordService.setMasterPasswordUnlockData({toJSON:()=>({salt:_email,kdf:{kdfType:_kdf,iterations:_iters},masterKeyWrappedUserKey:_tj.Key})},_uid);await this.userDecryptionOptionsService.setUserDecryptionOptionsById(_uid,{hasMasterPassword:!0});await this.tokenService.setTokens(_tj.access_token,"lock",_c.vaultTimeout||"never",_tj.refresh_token||null,null);await this.vaultTimeoutSettingsService.setVaultTimeout(_uid,_c.vaultTimeout||"never");await this.vaultTimeoutSettingsService.setVaultTimeoutAction(_uid,"lock");await this.accountService.switchAccount(_uid);await this.unlockService.unlockWithMasterPassword(_uid,_pw);if(_c.locale)await this.i18nService.setLocale(_c.locale);await chrome.storage.local.set({global_vaultBrowserIntroCarousel_introCarouselDismissed:{__json__:!0,value:"true"},global_vaultBrowserDefaultPasswordManagerPrompt_defaultPasswordManagerPromptDismissed:{__json__:!0,value:"true"},global_vaultBrowserDefaultPasswordManagerPrompt_defaultPasswordManagerPromptFreshInstallEligible:{__json__:!0,value:"false"}});}catch(_e){self.__abManagedLoginError=String((_e&&_e.stack)||_e);this.logService&&this.logService.warning("[AnyBrowserManagedLogin] Auto-login skipped: "+_e)}})();}
         """
 
         var patched = code
         patched.replaceSubrange(range, with: helper)
         return patched
+    }
+
+    // MARK: - Patch 3: Allow loopback http://127.0.0.1 & http://localhost (remote URLs still require HTTPS)
+
+    private static func applyLoopbackHttpPatch(to code: String) -> String {
+        let pattern = #"!([A-Za-z0-9_.$]+)\.startsWith\("https://"\)(&&!this\.platformUtilsService\.isDev\(\))"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { return code }
+        let replacement = #"!$1.startsWith("https://")&&!$1.startsWith("http://127.0.0.1")&&!$1.startsWith("http://localhost")$2"#
+        return regex.stringByReplacingMatches(
+            in: code,
+            options: [],
+            range: NSRange(code.startIndex..., in: code),
+            withTemplate: replacement
+        )
     }
 
     private static func firstMatch(pattern: String, in text: String) -> NSTextCheckingResult? {
