@@ -186,11 +186,13 @@ extension AutomationHTTP {
         var tags: [String]
         var accountStatus: AccountStatus?
         var pendingRestart: Bool
+        /// Optional fixed local HTTP proxy port (127.0.0.1:<port>) shared with external tools.
+        var sharedProxyPort: Int?
         /// Set for Profiles in the recycle bin.
         var deletedAt: Date?
 
         private enum CodingKeys: String, CodingKey {
-            case id, name, group, port, status, debugReady, tags, accountStatus, pendingRestart, deletedAt
+            case id, name, group, port, status, debugReady, tags, accountStatus, pendingRestart, sharedProxyPort, deletedAt
         }
 
         func encode(to encoder: Encoder) throws {
@@ -205,6 +207,7 @@ extension AutomationHTTP {
             // Written as null when unset, so every Profile has the same fields.
             try container.encode(accountStatus, forKey: .accountStatus)
             try container.encode(pendingRestart, forKey: .pendingRestart)
+            try container.encodeIfPresent(sharedProxyPort, forKey: .sharedProxyPort)
             try container.encodeIfPresent(deletedAt, forKey: .deletedAt)
         }
     }
@@ -492,7 +495,8 @@ extension AutomationHTTP {
     static func object(_ profile: BrowserProfile, backend: AutomationBackend) -> ProfileObject {
         var object = ProfileObject(id: profile.id, name: profile.name, group: profile.group, port: profile.port,
                                    status: "stopped", debugReady: false, tags: profile.tags,
-                                   accountStatus: profile.accountStatus, pendingRestart: false)
+                                   accountStatus: profile.accountStatus, pendingRestart: false,
+                                   sharedProxyPort: profile.sharedProxyPort)
         switch backend.state(for: profile.id) {
         case .stopped: object.status = "stopped"
         case .starting: object.status = "starting"

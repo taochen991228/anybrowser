@@ -172,6 +172,9 @@ public struct BrowserProfile: Identifiable, Codable, Equatable, Sendable {
     public var transitProxies: [String]
     /// Strict static-IP + anti-CN fail-closed egress guard settings for this Profile's proxy.
     public var proxyGuard: ProxyGuardSettings
+    /// Optional fixed local HTTP proxy port (127.0.0.1:<port>) shared persistently with external
+    /// tools such as Magpie or Claude Code, and reused by this Profile's browser.
+    public var sharedProxyPort: Int?
     /// Free-form group shown in the sidebar; empty means ungrouped.
     public var group: String
     public var notes: String
@@ -190,6 +193,7 @@ public struct BrowserProfile: Identifiable, Codable, Equatable, Sendable {
     public init(id: UUID = UUID(), name: String, port: Int, fingerprint: FingerprintSettings,
                 proxy: String = BrowserProfile.defaultProxy, transitProxies: [String] = [],
                 transitProxy: String = "", proxyGuard: ProxyGuardSettings = ProxyGuardSettings(),
+                sharedProxyPort: Int? = nil,
                 group: String = "", notes: String = "",
                 passkeyBox: PasskeyBoxAccount? = nil, launch: LaunchOptions = LaunchOptions(),
                 tags: [String] = [], accountStatus: AccountStatus? = nil,
@@ -202,6 +206,7 @@ public struct BrowserProfile: Identifiable, Codable, Equatable, Sendable {
         let legacy = transitProxy.trimmingCharacters(in: .whitespacesAndNewlines)
         self.transitProxies = !transitProxies.isEmpty ? transitProxies : (legacy.isEmpty ? [] : [legacy])
         self.proxyGuard = proxyGuard
+        self.sharedProxyPort = sharedProxyPort
         self.group = group
         self.notes = notes
         self.passkeyBox = passkeyBox
@@ -212,7 +217,7 @@ public struct BrowserProfile: Identifiable, Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, port, fingerprint, proxy, transitProxies, transitProxy, proxyGuard
+        case id, name, port, fingerprint, proxy, transitProxies, transitProxy, proxyGuard, sharedProxyPort
         case group, notes, passkeyBox, launch, tags, accountStatus, deviceIdentity
     }
 
@@ -232,6 +237,7 @@ public struct BrowserProfile: Identifiable, Codable, Equatable, Sendable {
             transitProxies = []
         }
         proxyGuard = try data.decodeIfPresent(ProxyGuardSettings.self, forKey: .proxyGuard) ?? ProxyGuardSettings()
+        sharedProxyPort = try data.decodeIfPresent(Int.self, forKey: .sharedProxyPort)
         group = try data.decodeIfPresent(String.self, forKey: .group) ?? ""
         notes = try data.decodeIfPresent(String.self, forKey: .notes) ?? ""
         passkeyBox = try data.decodeIfPresent(PasskeyBoxAccount.self, forKey: .passkeyBox)
@@ -251,6 +257,7 @@ public struct BrowserProfile: Identifiable, Codable, Equatable, Sendable {
         try container.encode(proxy, forKey: .proxy)
         try container.encode(transitProxies, forKey: .transitProxies)
         try container.encode(proxyGuard, forKey: .proxyGuard)
+        try container.encodeIfPresent(sharedProxyPort, forKey: .sharedProxyPort)
         try container.encode(group, forKey: .group)
         try container.encode(notes, forKey: .notes)
         try container.encodeIfPresent(passkeyBox, forKey: .passkeyBox)
@@ -272,10 +279,11 @@ public struct BrowserProfile: Identifiable, Codable, Equatable, Sendable {
     }
 
     /// Whether this Profile's browser must launch through `AnyBrowserRelay`: true for any multi-hop
-    /// chain, any proxy with credentials, or any proxied Profile with `proxyGuard` enabled.
+    /// chain, any proxy with credentials, any proxied Profile with `proxyGuard` enabled, or a Profile
+    /// exposing a fixed `sharedProxyPort`.
     public var requiresRelay: Bool {
         guard let chain = try? proxyChain() else { return false }
-        return chain.needsRelay || proxyGuard.enabled
+        return chain.needsRelay || proxyGuard.enabled || sharedProxyPort != nil
     }
 }
 
@@ -360,6 +368,14 @@ extension BrowserProfile {
         result.transitProxies = transitProxies.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         _ = try ProxyChain.parse(proxy: result.proxy, transitProxies: result.transitProxies)
         result.proxyGuard = try proxyGuard.validated()
+        if let sharedPort = result.sharedProxyPort {
+            guard (1024...65535).contains(sharedPort) else {
+                throw ProfileError.invalid("共享代理端口须为 1024–65535。")
+            }
+            guard sharedPort != result.port else {
+                throw ProfileError.invalid("共享代理端口不能与调试端口 \(result.port) 相同。")
+            }
+        }
         result.group = group.trimmingCharacters(in: .whitespacesAndNewlines)
         guard result.group.count <= 40, result.group.unicodeScalars.count <= 320,
               !result.group.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
@@ -390,7 +406,7 @@ extension BrowserProfile {
         ]
         if let chain = try? ProxyChain.parse(proxy: proxy, transitProxies: transitProxies) {
             // The relay looks like a proxy without sign-in, and keeps host names for the upstream to resolve.
-            if (chain.needsRelay || proxyGuard.enabled), let relayPort {
+            if (chain.needsRelay || proxyGuard.enabled || sharedProxyPort != nil), let relayPort {
                 arguments.append("--proxy-server=http://127.0.0.1:\(relayPort)")
             } else {
                 arguments.append("--proxy-server=\(chain.exit.server)")

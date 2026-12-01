@@ -23,6 +23,8 @@ struct ProxyCard: View {
     private var check: ProxyCenter.Check? { center.check(for: draft.profile.id, proxy: draft.profile.proxySpec) }
     private var proxyLibrary: ProxyLibrary? { workbench.coordinator?.proxyLibrary }
     private var runState: BrowserRunState { workbench.state(for: draft.profile.id) }
+    private var activeSharedPort: Int? { workbench.sharedRelayPort(for: draft.profile.id) }
+    private var isRelayActive: Bool { runState.isRunning || activeSharedPort != nil }
     private var gateStatus: ProfileGateStatus { workbench.gateStatus(for: draft.profile.id) }
     private var isChainedMode: Bool { !draft.profile.transitProxies.isEmpty }
     private var hasProxyAddress: Bool { !draft.profile.proxy.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -107,7 +109,7 @@ struct ProxyCard: View {
                     RoundedRectangle(cornerRadius: 9, style: .continuous)
                         .fill(badge.tint.opacity(0.14))
                         .frame(width: 34, height: 34)
-                    if case .checking = gateStatus, runState.isRunning {
+                    if case .checking = gateStatus, isRelayActive {
                         ProgressView().controlSize(.small)
                     } else {
                         Image(systemName: badge.icon)
@@ -126,7 +128,7 @@ struct ProxyCard: View {
                 }
                 Spacer(minLength: 8)
                 HStack(spacing: 8) {
-                    if runState.isRunning && draft.profile.proxyGuard.enabled && hasProxyAddress {
+                    if isRelayActive && draft.profile.proxyGuard.enabled && hasProxyAddress {
                         gateActionButtons
                     }
                     Text(badge.label)
@@ -140,7 +142,7 @@ struct ProxyCard: View {
                 }
             }
 
-            if runState.isRunning, case let .tripped(reason, _, nextRetryAt, policyViolation) = gateStatus {
+            if isRelayActive, case let .tripped(reason, _, nextRetryAt, policyViolation) = gateStatus {
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "bolt.slash.fill")
                         .font(.system(size: 12))
@@ -210,7 +212,7 @@ struct ProxyCard: View {
         if !draft.profile.proxyGuard.enabled {
             return ("未开熔断", "shield.slash", WorkbenchPalette.amber, WorkbenchPalette.amber.opacity(0.35))
         }
-        if runState.isRunning {
+        if isRelayActive {
             switch gateStatus {
             case .open:
                 return ("已放行", "checkmark.shield.fill", WorkbenchPalette.green, WorkbenchPalette.green.opacity(0.35))
@@ -233,7 +235,7 @@ struct ProxyCard: View {
     private var summaryTitle: String {
         if !hasProxyAddress { return "直连系统网络" }
         let pinned = draft.profile.proxyGuard.pinnedIP.trimmingCharacters(in: .whitespacesAndNewlines)
-        if runState.isRunning, case .open(let ip, _, _, _) = gateStatus {
+        if isRelayActive, case .open(let ip, _, _, _) = gateStatus {
             return "出口已锁定 · \(ip)"
         }
         if !pinned.isEmpty {
@@ -247,12 +249,13 @@ struct ProxyCard: View {
 
     private var summarySubtitle: String {
         if !hasProxyAddress { return "留空使用 macOS 系统网络" }
-        if runState.isRunning, case .open(_, let country, let checkedAt, _) = gateStatus {
+        let sharedTag = activeSharedPort.map { "共享 127.0.0.1:\($0) · " } ?? ""
+        if isRelayActive, case .open(_, let country, let checkedAt, _) = gateStatus {
             let region = country.isEmpty ? "" : "\(Locale(identifier: "zh_CN").localizedString(forRegionCode: country) ?? country) · "
-            return "\(region)巡检于 \(Self.when(checkedAt))"
+            return "\(sharedTag)\(region)巡检于 \(Self.when(checkedAt))"
         }
         if let chain = parsedChain {
-            return chain.summary
+            return "\(sharedTag)\(chain.summary)"
         }
         return "支持直接粘贴 IP:端口:账号:密码"
     }
@@ -521,6 +524,9 @@ struct ProxyCard: View {
         var parts: [String] = []
         if hasProxyAddress {
             parts.append(draft.profile.proxyGuard.enabled ? "静态熔断" : "熔断关")
+            if let port = draft.profile.sharedProxyPort {
+                parts.append(activeSharedPort == port ? "共享 :\(port)" : ":\(port)")
+            }
         }
         if let fixed = languageStore.activeLanguage {
             parts.append(fixed)
@@ -528,6 +534,19 @@ struct ProxyCard: View {
             parts.append("语言随出口")
         }
         return parts.joined(separator: " · ")
+    }
+
+    private var sharedPortBinding: Binding<String> {
+        Binding {
+            draft.profile.sharedProxyPort.map(String.init) ?? ""
+        } set: { raw in
+            let digits = raw.filter(\.isNumber)
+            if digits.isEmpty {
+                draft.profile.sharedProxyPort = nil
+            } else if let value = Int(digits) {
+                draft.profile.sharedProxyPort = value
+            }
+        }
     }
 
     private var policyPopover: some View {
@@ -573,6 +592,30 @@ struct ProxyCard: View {
                             .padding(.leading, 18)
                             .accessibilityIdentifier("proxy-guard-block-private")
                     }
+                }
+                Divider()
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("本机共享代理端口（Magpie / CLI）")
+                        .font(.system(size: 12, weight: .semibold))
+                    HStack(spacing: 8) {
+                        Text("127.0.0.1:")
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundColor(WorkbenchPalette.muted)
+                        TextField("如 17001，留空关闭", text: sharedPortBinding)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12, design: .monospaced))
+                            .frame(width: 140)
+                            .accessibilityIdentifier("proxy-shared-port")
+                        if let live = activeSharedPort, live == draft.profile.sharedProxyPort {
+                            Text("运行中")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(WorkbenchPalette.green)
+                        }
+                    }
+                    Text("保存后由 AnyBrowser 常驻转发，关闭浏览器窗口仍在线，且共享同一套静态 IP 熔断。")
+                        .font(.system(size: 11))
+                        .foregroundColor(WorkbenchPalette.muted)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Divider()
             }

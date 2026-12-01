@@ -120,6 +120,7 @@ extension ProfileDraft {
         case .proxy:
             return profile.proxy == other.profile.proxy && profile.transitProxies == other.profile.transitProxies
                 && profile.proxyGuard == other.profile.proxyGuard
+                && profile.sharedProxyPort == other.profile.sharedProxyPort
         case .group: return profile.group == other.profile.group
         case .notes: return profile.notes == other.profile.notes
         case .passkeyBox: return profile.passkeyBox == other.profile.passkeyBox
@@ -143,6 +144,7 @@ extension ProfileDraft {
             profile.proxy = other.profile.proxy
             profile.transitProxies = other.profile.transitProxies
             profile.proxyGuard = other.profile.proxyGuard
+            profile.sharedProxyPort = other.profile.sharedProxyPort
         case .group: profile.group = other.profile.group
         case .notes: profile.notes = other.profile.notes
         case .passkeyBox: profile.passkeyBox = other.profile.passkeyBox

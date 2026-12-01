@@ -101,6 +101,126 @@ extension BrowserRuntime {
         directory.appendingPathComponent(RelayHelper.portFileName)
     }
 
+    func sharedRelayPortFile(_ directory: URL) -> URL {
+        directory.appendingPathComponent(".anybrowser-shared-relay.port")
+    }
+
+    /// Ensures the Profile's persistent shared relay is listening on `profile.sharedProxyPort`.
+    /// Idempotent when already running with the same port and proxy chain/guard digest.
+    @discardableResult
+    func ensureSharedRelay(for profile: BrowserProfile) async throws -> RelayReceipt? {
+        let id = profile.id
+        guard let sharedPort = profile.sharedProxyPort,
+              let chain = try ProxyChain.parse(proxy: profile.proxy, transitProxies: profile.transitProxies) else {
+            await stopSharedRelay(for: id)
+            return nil
+        }
+        let digest = RelayReceipt.digest(chain, guardSettings: profile.proxyGuard)
+        if let existing = sharedRelays[id], existing.process.isRunning,
+           existing.port == sharedPort, existing.upstreamDigest == digest,
+           ProcessInspection.hasLoopbackDebugListener(pid: existing.receipt.pid, port: sharedPort) {
+            if sharedRelayPorts[id] != sharedPort { sharedRelayPorts[id] = sharedPort }
+            return existing.receipt
+        }
+        await stopSharedRelay(for: id)
+        guard let executable = engine.relayExecutable else {
+            throw BrowserRuntimeError.message("此 AnyBrowser 缺少代理中继组件，无法启用共享代理端口。")
+        }
+        let directory = dataDirectory(for: id)
+        try PrivateDirectory.ensure(directory)
+        let portFile = sharedRelayPortFile(directory)
+        unlink(portFile.path)
+        let input = Pipe()
+        let output = Pipe()
+        let log = LaunchLog()
+        log.read(from: output.fileHandleForReading)
+        let helper = Process()
+        helper.executableURL = executable
+        helper.arguments = ["--config", "-", "--port-file", portFile.path,
+                            "--listen-port", String(sharedPort),
+                            "--watch-pid", String(getpid())]
+        helper.standardInput = input
+        helper.standardOutput = FileHandle.nullDevice
+        helper.standardError = output
+        helper.terminationHandler = { [weak self] process in
+            let pid = process.processIdentifier
+            Task { @MainActor [weak self] in
+                guard let self, self.sharedRelays[id]?.receipt.pid == pid else { return }
+                self.sharedRelays[id]?.control.close()
+                self.sharedRelays[id] = nil
+                self.sharedRelayPorts[id] = nil
+                if self.children[id] == nil {
+                    self.relayControls[id] = nil
+                }
+            }
+        }
+        try helper.run()
+        try? input.fileHandleForReading.close()
+        let writer = fcntl(input.fileHandleForWriting.fileDescriptor, F_DUPFD_CLOEXEC, 0)
+        try? input.fileHandleForWriting.close()
+        if writer >= 0 { _ = fcntl(writer, F_SETNOSIGPIPE, 1) }
+        var configuration: [String: Any] = ["upstream": chain.exit.url, "connectTimeout": 15,
+                                            "relaunchGrace": 0]
+        if chain.isChained {
+            configuration["chain"] = chain.hops.map(\.url)
+        }
+        if profile.proxyGuard.enabled {
+            configuration["gateClosed"] = true
+            configuration["gateReason"] = "等待首次出口 IP 验证"
+            configuration["blockPrivateNetworks"] = profile.proxyGuard.blockPrivateNetworks
+        }
+        let line = String(decoding: try JSONSerialization.data(withJSONObject: configuration), as: UTF8.self) + "\n"
+        var receipt: RelayReceipt?
+        if writer >= 0, RelayLaunch.write(line, to: writer) {
+            await waitUntil(seconds: relayStartTimeout) {
+                if let port = readPort(portFile), port == sharedPort,
+                   ProcessInspection.hasLoopbackDebugListener(pid: helper.processIdentifier, port: port),
+                   let stamp = ProcessStamp.read(helper.processIdentifier) {
+                    receipt = RelayReceipt(pid: helper.processIdentifier, stamp: stamp, port: port, upstream: digest)
+                }
+                return receipt != nil || !helper.isRunning
+            }
+        }
+        if let receipt, helper.isRunning {
+            let control = RelayControl(fd: writer)
+            if !profile.proxyGuard.enabled {
+                control.close()
+            }
+            let entry = SharedRelayEntry(process: helper, receipt: receipt, control: control,
+                                         port: sharedPort, upstreamDigest: digest)
+            sharedRelays[id] = entry
+            sharedRelayPorts[id] = sharedPort
+            if profile.proxyGuard.enabled {
+                relayControls[id]?.close()
+                relayControls[id] = control
+            }
+            return receipt
+        }
+        if writer >= 0 { close(writer) }
+        output.fileHandleForReading.readabilityHandler = nil
+        await end(helper)
+        await log.waitForEnd(seconds: 0.2)
+        var text = "共享代理端口 127.0.0.1:\(sharedPort) 未能启动。"
+        let tail = log.tail(lines: 3)
+        if !tail.isEmpty { text += "\n最近的输出：\n" + tail }
+        throw BrowserRuntimeError.message(text)
+    }
+
+    /// Stops any persistent shared relay running for `id`.
+    public func stopSharedRelay(for id: UUID) async {
+        guard let existing = sharedRelays.removeValue(forKey: id) else {
+            sharedRelayPorts[id] = nil
+            return
+        }
+        sharedRelayPorts[id] = nil
+        existing.control.close()
+        if children[id] == nil {
+            relayControls[id] = nil
+        }
+        await end(existing.process)
+        unlink(sharedRelayPortFile(dataDirectory(for: id)).path)
+    }
+
     /// Starts the Profile's relay to `chain` and waits until it listens. Its output joins the
     /// browser's launch log. Fails without leaving a process behind.
     func startRelay(to chain: ProxyChain, guardSettings: ProxyGuardSettings = ProxyGuardSettings(enabled: false, blockPrivateNetworks: false),

@@ -88,6 +88,12 @@ public final class LaunchCoordinator: ObservableObject {
         automation.backend = self
         runtime.$states.sink { [weak self] states in self?.statesChanging(to: states) }
             .store(in: &subscriptions)
+        runtime.$sharedRelayPorts.sink { [weak self] _ in self?.updateActivity() }
+            .store(in: &subscriptions)
+        store.$profiles.dropFirst().sink { [weak self] _ in
+            Task { @MainActor [weak self] in await self?.syncSharedRelays() }
+        }
+        .store(in: &subscriptions)
         automation.$status.sink { [weak self] status in self?.updateActivity(automation: status) }
             .store(in: &subscriptions)
     }
@@ -147,6 +153,7 @@ public final class LaunchCoordinator: ObservableObject {
         storedOptions.startURLs = []
         if launched.fingerprint != stored.fingerprint || launched.proxy != stored.proxy
             || launched.transitProxies != stored.transitProxies
+            || launched.sharedProxyPort != stored.sharedProxyPort
             || launched.proxyGuard.enabled != stored.proxyGuard.enabled
             || launched.proxyGuard.blockPrivateNetworks != stored.proxyGuard.blockPrivateNetworks
             || startedOptions != storedOptions {
@@ -246,7 +253,9 @@ public final class LaunchCoordinator: ObservableObject {
             outcome = try await runtime.start(profile, passkeyBox: started.passkeyBox, overrides: overrides,
                                               gateCheck: gateHook)
         } catch {
-            clearGateState(for: id)
+            if !runtime.hasSharedRelay(for: id) {
+                clearGateState(for: id)
+            }
             exitReview?.discard()
             throw error
         }
@@ -323,12 +332,49 @@ public final class LaunchCoordinator: ObservableObject {
     public func startMonitoring(every interval: TimeInterval = 3) {
         guard monitor == nil else { return }
         monitor = Task { [weak self] in
+            await self?.syncSharedRelays()
             while !Task.isCancelled {
                 guard let self else { return }
                 await self.refreshRunning()
                 try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
             }
         }
+    }
+
+    /// Reconciles persistent shared `AnyBrowserRelay` listeners with the saved Profiles'
+    /// `sharedProxyPort` settings, arming `EgressGate` when guard is enabled.
+    public func syncSharedRelays() async {
+        let activeProfiles = store.profiles
+        let desiredIDs = Set(activeProfiles.compactMap { profile -> UUID? in
+            guard profile.sharedProxyPort != nil, (try? profile.proxyChain()) != nil else { return nil }
+            return profile.id
+        })
+        for runningID in Array(runtime.sharedRelayPorts.keys) where !desiredIDs.contains(runningID) {
+            await runtime.stopSharedRelay(for: runningID)
+            if !runtime.status(for: runningID).isRunning {
+                clearGateState(for: runningID)
+            }
+        }
+        for profile in activeProfiles where desiredIDs.contains(profile.id) {
+            let wasRunning = runtime.hasSharedRelay(for: profile.id)
+            let oldPort = runtime.sharedRelayPort(for: profile.id)
+            do {
+                _ = try await runtime.ensureSharedRelay(for: profile)
+                let portChanged = oldPort != profile.sharedProxyPort
+                if profile.proxyGuard.enabled {
+                    let needsArm = !wasRunning || portChanged || gateStatuses[profile.id] == nil
+                        || gateStatuses[profile.id] == .unprotected
+                    if needsArm {
+                        _ = await verifyAndArmGateOnLaunch(for: profile.id)
+                    }
+                } else if !runtime.status(for: profile.id).isRunning {
+                    clearGateState(for: profile.id)
+                }
+            } catch {
+                lateWarnings.send((profile.id, [error.localizedDescription]))
+            }
+        }
+        updateActivity()
     }
 
     public func stopMonitoring() {
@@ -363,7 +409,9 @@ public final class LaunchCoordinator: ObservableObject {
         let now = ProcessInfo.processInfo.systemUptime
         for (id, state) in states where state == .stopped {
             if case .running = runtime.status(for: id) { exits[id] = now }
-            clearGateState(for: id)
+            if !runtime.hasSharedRelay(for: id) {
+                clearGateState(for: id)
+            }
         }
         updateActivity(states: states)
     }
@@ -387,7 +435,7 @@ public final class LaunchCoordinator: ObservableObject {
             case .stopped, .failed: return false
             }
         }
-        let needed = serving || browsing || !launches.isEmpty
+        let needed = serving || browsing || !launches.isEmpty || !runtime.sharedRelayPorts.isEmpty
         if needed, activity == nil {
             activity = ProcessInfo.processInfo.beginActivity(
                 options: .userInitiatedAllowingIdleSystemSleep,

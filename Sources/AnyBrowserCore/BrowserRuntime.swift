@@ -120,6 +120,16 @@ public struct LaunchOutcome: Equatable, Sendable {
 @MainActor
 public final class BrowserRuntime: ObservableObject {
     @Published public private(set) var states: [UUID: BrowserRunState] = [:]
+    /// Active persistent shared proxy ports (127.0.0.1:<port>) managed by AnyBrowser per Profile.
+    @Published public internal(set) var sharedRelayPorts: [UUID: Int] = [:]
+
+    struct SharedRelayEntry {
+        let process: Process
+        let receipt: RelayReceipt
+        let control: RelayControl
+        let port: Int
+        let upstreamDigest: String
+    }
 
     struct Receipt: Codable, Equatable {
         let pid: Int32
@@ -138,9 +148,11 @@ public final class BrowserRuntime: ObservableObject {
     let applicationSupport: URL?
     let caches: URL?
     private let localSession: URLSession
-    private var children: [UUID: Process] = [:]
+    var children: [UUID: Process] = [:]
     /// Live control channels to guarded Profiles' `AnyBrowserRelay` helpers.
-    private var relayControls: [UUID: RelayControl] = [:]
+    var relayControls: [UUID: RelayControl] = [:]
+    /// Persistent shared `AnyBrowserRelay` processes that stay alive independently of Chromium windows.
+    var sharedRelays: [UUID: SharedRelayEntry] = [:]
     /// Exit sources for running browsers that are not children of this process: adopted after
     /// AnyBrowser restarted, or relaunched by the browser itself (chrome://restart).
     private var watchers: [UUID: (pid: Int32, source: DispatchSourceProcess)] = [:]
@@ -231,6 +243,14 @@ public final class BrowserRuntime: ObservableObject {
 
     public func hasRelayControl(for id: UUID) -> Bool {
         relayControls[id]?.isOpen == true
+    }
+
+    public func hasSharedRelay(for id: UUID) -> Bool {
+        sharedRelays[id]?.process.isRunning == true
+    }
+
+    public func sharedRelayPort(for id: UUID) -> Int? {
+        sharedRelayPorts[id]
     }
 
     /// Opens or renews the egress gate on a running Profile's relay helper.
@@ -330,11 +350,16 @@ public final class BrowserRuntime: ObservableObject {
             log.read(from: output.fileHandleForReading)
             // The relay has to listen before the browser starts, since its port goes into the arguments.
             var relay: RelayLaunch?
+            var sharedRelayReceipt: RelayReceipt?
             if let chain = try ProxyChain.parse(proxy: profile.proxy, transitProxies: profile.transitProxies),
-               chain.needsRelay || profile.proxyGuard.enabled {
+               chain.needsRelay || profile.proxyGuard.enabled || profile.sharedProxyPort != nil {
                 do {
-                    relay = try await startRelay(to: chain, guardSettings: profile.proxyGuard,
-                                                 directory: directory, output: output, log: log)
+                    if profile.sharedProxyPort != nil {
+                        sharedRelayReceipt = try await ensureSharedRelay(for: profile)
+                    } else {
+                        relay = try await startRelay(to: chain, guardSettings: profile.proxyGuard,
+                                                     directory: directory, output: output, log: log)
+                    }
                 } catch {
                     output.fileHandleForReading.readabilityHandler = nil
                     throw error
@@ -342,7 +367,8 @@ public final class BrowserRuntime: ObservableObject {
             }
             DefaultBookmarksSeeder.seedIfNeeded(userDataDirectory: directory)
             await BitwardenProfileSeeder.prepareIfNeeded(profile: profile, storage: storage, userDataDirectory: directory)
-            let arguments = launchArguments(profile, directory: directory, relayPort: relay?.receipt.port)
+            let effectiveRelayReceipt = sharedRelayReceipt ?? relay?.receipt
+            let arguments = launchArguments(profile, directory: directory, relayPort: effectiveRelayReceipt?.port)
                 + (overrides.headless ? ["--headless=new"] : []) + extraArguments
             let child = Process()
             child.executableURL = engine.executable
@@ -385,7 +411,7 @@ public final class BrowserRuntime: ObservableObject {
                 relay.hand(over: child.processIdentifier, keepControl: profile.proxyGuard.enabled)
                 relayControls[id]?.close()
                 relayControls[id] = profile.proxyGuard.enabled ? relay.control : nil
-            } else {
+            } else if sharedRelayReceipt == nil {
                 relayControls[id]?.close()
                 relayControls[id] = nil
             }
@@ -396,7 +422,7 @@ public final class BrowserRuntime: ObservableObject {
                     throw await launchFailure("Chromium 在调试端口就绪前退出", child: child, log: log)
                 }
                 let receipt = Receipt(pid: child.processIdentifier, stamp: stamp, port: profile.port,
-                                      device: details.st_dev, inode: details.st_ino, relay: relay?.receipt)
+                                      device: details.st_dev, inode: details.st_ino, relay: effectiveRelayReceipt)
                 try JSONEncoder().encode(receipt).write(to: receiptURL(directory), options: .atomic)
                 launchReceipt = receipt
                 let deadline = ProcessInfo.processInfo.systemUptime + readinessTimeout
@@ -504,9 +530,11 @@ public final class BrowserRuntime: ObservableObject {
                 try await Task.sleep(nanoseconds: force ? 50_000_000 : 100_000_000)
             }
             try? FileManager.default.removeItem(at: receiptURL(directory))
-            relayControls[id]?.close()
-            relayControls[id] = nil
-            await endRelay(receipt.relay, directory: directory)
+            if sharedRelays[id] == nil {
+                relayControls[id]?.close()
+                relayControls[id] = nil
+                await endRelay(receipt.relay, directory: directory)
+            }
             stopWatching(id)
             states[id] = .stopped
         } catch {
@@ -578,8 +606,10 @@ public final class BrowserRuntime: ObservableObject {
     private func childExited(id: UUID, pid: Int32, exit: ExitStatus) {
         guard children[id]?.processIdentifier == pid else { return }
         children[id] = nil
-        relayControls[id]?.close()
-        relayControls[id] = nil
+        if sharedRelays[id] == nil {
+            relayControls[id]?.close()
+            relayControls[id] = nil
+        }
         logs[id]?.note("Chromium 已退出（\(exit)）")
         if case .running(let runningPID, _, _) = status(for: id), runningPID == pid {
             states[id] = .stopped

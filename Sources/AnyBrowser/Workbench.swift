@@ -648,6 +648,10 @@ final class Workbench: ObservableObject {
         coordinator?.gateStatus(for: id) ?? .unprotected
     }
 
+    func sharedRelayPort(for id: UUID) -> Int? {
+        runtime?.sharedRelayPort(for: id)
+    }
+
     func pauseNetwork(_ id: UUID) {
         coordinator?.pauseNetwork(for: id)
         notice = Notice(text: "已手动暂停该 Profile 的外网连接，现有连接已切断。")

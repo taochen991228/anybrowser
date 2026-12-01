@@ -90,7 +90,7 @@ extension LaunchCoordinator {
         guard var current = profile(id) else { throw ProfileError.invalid("找不到这个 Profile。") }
         current.proxyGuard.pinnedIP = ""
         try store.save(current)
-        if case .running = runtime.status(for: id), current.proxyGuard.enabled {
+        if (runtime.status(for: id).isRunning || runtime.hasSharedRelay(for: id)), current.proxyGuard.enabled {
             stopGateWatchdog(for: id)
             _ = runtime.closeRelayGate(for: id, reason: "静态 IP 绑定已清除，请复检并重新绑定")
             gateStatuses[id] = .tripped(reason: "静态 IP 绑定已清除，请点击「复检并恢复」重新绑定非大陆出口 IP。",
@@ -184,7 +184,8 @@ extension LaunchCoordinator {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: UInt64(ProxyGuardSettings.checkIntervalSeconds * 1_000_000_000))
                 guard !Task.isCancelled, let self else { return }
-                guard case .running = self.runtime.status(for: id), self.runtime.hasRelayControl(for: id) else {
+                guard (self.runtime.status(for: id).isRunning || self.runtime.hasSharedRelay(for: id)),
+                      self.runtime.hasRelayControl(for: id) else {
                     self.clearGateState(for: id)
                     return
                 }
@@ -210,7 +211,8 @@ extension LaunchCoordinator {
         gateWatchdogs[id] = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             guard !Task.isCancelled, let self else { return }
-            guard case .running = self.runtime.status(for: id), self.runtime.hasRelayControl(for: id) else {
+            guard (self.runtime.status(for: id).isRunning || self.runtime.hasSharedRelay(for: id)),
+                  self.runtime.hasRelayControl(for: id) else {
                 self.clearGateState(for: id)
                 return
             }

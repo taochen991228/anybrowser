@@ -47,15 +47,20 @@ struct Configuration: Decodable {
     var blockPrivateNetworks: Bool?
 }
 
-let usage = "用法：AnyBrowserRelay --config <文件|-> --port-file <文件> [--watch-pid <pid>] [--follow <资料目录>]"
+let usage = "用法：AnyBrowserRelay --config <文件|-> --port-file <文件> [--listen-port <端口>] [--watch-pid <pid>] [--follow <资料目录>]"
 var options: [String: String] = [:]
 var arguments = CommandLine.arguments.dropFirst()
 while let name = arguments.popFirst() {
-    guard ["--config", "--port-file", "--watch-pid", "--follow"].contains(name), options[name] == nil,
+    guard ["--config", "--port-file", "--listen-port", "--watch-pid", "--follow"].contains(name), options[name] == nil,
           let value = arguments.popFirst() else { fail(.usage, usage) }
     options[name] = value
 }
 guard let configPath = options["--config"], let portPath = options["--port-file"] else { fail(.usage, usage) }
+var listenPort = 0
+if let text = options["--listen-port"] {
+    guard let parsed = Int(text), (1...65535).contains(parsed) else { fail(.usage, usage) }
+    listenPort = parsed
+}
 var initialPID: pid_t?
 if let text = options["--watch-pid"] {
     guard let pid = pid_t(text), pid > 0 else { fail(.usage, usage) }
@@ -221,7 +226,7 @@ func writePortFile(_ port: Int) {
 Task {
     let port: Int
     do {
-        port = try await relay.start()
+        port = try await relay.start(port: listenPort)
     } catch {
         fail(.unavailable, error.localizedDescription)
     }
