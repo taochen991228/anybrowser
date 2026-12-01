@@ -8,6 +8,8 @@ struct VaultwardenSettingsSheet: View {
     @ObservedObject var workbench: Workbench
     @Environment(\.dismiss) private var dismiss
     @State private var serverURLInput = VaultwardenConfig.defaultServerURL
+    @State private var unifiedPasswordInput = ""
+    @State private var hasUnifiedPassword = false
     @State private var busyAction: String?
     @State private var feedback: (text: String, isError: Bool)?
     @State private var showLegacyPasskeyBox = false
@@ -33,6 +35,42 @@ struct VaultwardenSettingsSheet: View {
                     .buttonStyle(WorkbenchButtonStyle(.neutral))
                     .disabled(busyAction != nil || workbench.store == nil)
                 }
+
+                Divider()
+
+                HStack {
+                    Text("全局统一主密码")
+                        .font(.system(size: 12, weight: .medium))
+                    Spacer()
+                    Text(hasUnifiedPassword ? "已设置（存系统钥匙串）" : "未设置（将随机生成）")
+                        .font(.system(size: 11))
+                        .foregroundColor(hasUnifiedPassword ? WorkbenchPalette.green : WorkbenchPalette.muted)
+                }
+                HStack(spacing: 8) {
+                    SecureField(hasUnifiedPassword ? "输入新密码以覆盖…" : "设置所有新 Profile 统一的 Bitwarden 主密码", text: $unifiedPasswordInput)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12))
+                    Button("保存统一密码") {
+                        saveUnifiedPassword()
+                    }
+                    .buttonStyle(WorkbenchButtonStyle(.neutral))
+                    .disabled(busyAction != nil || workbench.store == nil || unifiedPasswordInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                Text("设置后，所有新建 Profile 的独立账号都会统一使用这个主密码（手机端只需记 1 个密码即可登录任意 Profile）。")
+                    .font(.system(size: 11))
+                    .foregroundColor(WorkbenchPalette.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if hasUnifiedPassword, let storage = workbench.store?.directory {
+                    Button(busyAction == "unify" ? "正在批量改密…" : "将已有老账号批量改为此统一密码") {
+                        runAction(id: "unify") {
+                            try await VaultwardenService.unifyExistingAccountPasswords(storage: storage)
+                        }
+                    }
+                    .buttonStyle(WorkbenchButtonStyle(.quiet))
+                    .disabled(busyAction != nil || !status.isVaultwardenOnline)
+                    .help("无损旋转所有已有 Profile 账号的主密码为全局统一主密码，原有密码与 Passkey 完全保留")
+                }
             }
             .padding(12)
             .fieldSurface()
@@ -48,13 +86,6 @@ struct VaultwardenSettingsSheet: View {
                     detail: patchDescription,
                     color: patchColor
                 )
-                if status.syncGate.isAvailable {
-                    statusRow(
-                        title: "手机同步闸门",
-                        detail: gateDescription,
-                        color: status.syncGate.isOpen ? WorkbenchPalette.amber : WorkbenchPalette.green
-                    )
-                }
             }
             .padding(12)
             .fieldSurface()
@@ -65,26 +96,6 @@ struct VaultwardenSettingsSheet: View {
                 }
                 .buttonStyle(WorkbenchButtonStyle(.neutral))
                 .disabled(!status.isVaultwardenOnline)
-
-                if status.syncGate.isAvailable {
-                    if status.syncGate.isOpen {
-                        Button(busyAction == "close" ? "正在关闸…" : "立即关闸") {
-                            runAction(id: "close") {
-                                try await VaultwardenService.closeSyncGate(storage: workbench.store?.directory)
-                            }
-                        }
-                        .buttonStyle(WorkbenchButtonStyle(.primary))
-                        .disabled(busyAction != nil)
-                    } else {
-                        Button(busyAction == "open" ? "正在开闸…" : "开闸同步 2 分钟") {
-                            runAction(id: "open") {
-                                try await VaultwardenService.openSyncGate(minutes: 2, storage: workbench.store?.directory)
-                            }
-                        }
-                        .buttonStyle(WorkbenchButtonStyle(.neutral))
-                        .disabled(busyAction != nil || !status.isVaultwardenOnline)
-                    }
-                }
 
                 if needsPatch, let storage = workbench.store?.directory {
                     Button(busyAction == "patch" ? "正在打补丁…" : "应用扩展补丁") {
@@ -149,6 +160,7 @@ struct VaultwardenSettingsSheet: View {
         .onAppear {
             if let storage = workbench.store?.directory {
                 serverURLInput = VaultwardenConfig.load(in: storage).serverURL
+                hasUnifiedPassword = VaultwardenAccountStore.unifiedPassword(in: storage) != nil
             }
             Task { await workbench.refreshVaultwardenStatus() }
         }
@@ -156,19 +168,6 @@ struct VaultwardenSettingsSheet: View {
 
     private var needsPatch: Bool {
         status.fido2PatchState == .unpatched || (status.fido2PatchState == .patched && !status.managedLoginPatched)
-    }
-
-    private var gateDescription: String {
-        switch status.syncGate {
-        case .unavailable:
-            return "未配置"
-        case .closed:
-            return "已关闭"
-        case .open(let remaining):
-            let mins = remaining / 60
-            let secs = remaining % 60
-            return mins > 0 ? "开启中（剩余 \(mins)m\(String(format: "%02d", secs))s）" : "开启中（剩余 \(secs)s）"
-        }
     }
 
     private var patchDescription: String {
@@ -208,6 +207,18 @@ struct VaultwardenSettingsSheet: View {
         }
     }
 
+    private func saveUnifiedPassword() {
+        guard let storage = workbench.store?.directory else { return }
+        do {
+            try VaultwardenAccountStore.saveUnifiedPassword(unifiedPasswordInput, in: storage)
+            unifiedPasswordInput = ""
+            hasUnifiedPassword = VaultwardenAccountStore.unifiedPassword(in: storage) != nil
+            feedback = ("已保存全局统一主密码到 macOS 系统钥匙串。", false)
+        } catch {
+            feedback = (error.localizedDescription, true)
+        }
+    }
+
     private func saveServerURL() {
         guard let storage = workbench.store?.directory else { return }
         var config = VaultwardenConfig.load(in: storage)
@@ -229,12 +240,7 @@ struct VaultwardenSettingsSheet: View {
             do {
                 let message = try await action()
                 await workbench.refreshVaultwardenStatus()
-                switch id {
-                case "open": feedback = ("手机同步闸门已开启（2 分钟后自动关闭）。", false)
-                case "close": feedback = ("手机同步闸门已关闭。", false)
-                case "patch": feedback = (message, false)
-                default: feedback = (message.isEmpty ? "操作已完成。" : message, false)
-                }
+                feedback = (message.isEmpty ? "操作已完成。" : message, false)
             } catch {
                 feedback = (error.localizedDescription, true)
             }

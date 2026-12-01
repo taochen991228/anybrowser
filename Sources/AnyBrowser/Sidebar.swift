@@ -368,19 +368,8 @@ struct LibrarySidebar: View {
 
     private var vaultwardenFootnote: some View {
         let status = workbench.vaultwardenStatus
-        let dotColor: Color = !status.isVaultwardenOnline
-            ? WorkbenchPalette.amber
-            : (status.syncGate.isOpen ? WorkbenchPalette.amber : WorkbenchPalette.green)
-        let summary: String = {
-            guard status.isVaultwardenOnline else { return "未运行" }
-            switch status.syncGate {
-            case .closed, .unavailable: return "在线"
-            case .open(let remaining):
-                let mins = remaining / 60
-                let secs = remaining % 60
-                return mins > 0 ? "开闸 \(mins)m\(String(format: "%02d", secs))s" : "开闸 \(secs)s"
-            }
-        }()
+        let dotColor: Color = status.isVaultwardenOnline ? WorkbenchPalette.green : WorkbenchPalette.amber
+        let summary = status.isVaultwardenOnline ? "在线" : "未连接"
         return Button {
             workbench.showingVaultwarden = true
         } label: {
@@ -395,7 +384,7 @@ struct LibrarySidebar: View {
                 Spacer(minLength: 2)
                 Text(summary)
                     .font(.system(size: 10, design: .monospaced))
-                    .foregroundColor(status.syncGate.isOpen ? WorkbenchPalette.amber : WorkbenchPalette.muted)
+                    .foregroundColor(WorkbenchPalette.muted)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }

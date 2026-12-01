@@ -1,24 +1,8 @@
-import Darwin
 import Foundation
 
-/// Health, optional sync-gate, and pure-Swift Bitwarden patch status.
+/// Health and pure-Swift Bitwarden patch status.
+/// Completely decoupled from how or where Vaultwarden is hosted (no external scripts or PID checks).
 public struct VaultwardenStatus: Equatable, Sendable {
-    public enum SyncGate: Equatable, Sendable {
-        case unavailable
-        case closed
-        case open(remainingSeconds: Int)
-
-        public var isOpen: Bool {
-            if case .open = self { return true }
-            return false
-        }
-
-        public var isAvailable: Bool {
-            if case .unavailable = self { return false }
-            return true
-        }
-    }
-
     public enum Fido2PatchState: Equatable, Sendable {
         case patched
         case unpatched
@@ -26,16 +10,12 @@ public struct VaultwardenStatus: Equatable, Sendable {
     }
 
     public var isVaultwardenOnline: Bool
-    public var isCaddyOnline: Bool
-    public var syncGate: SyncGate
     public var fido2PatchState: Fido2PatchState
     public var managedLoginPatched: Bool
     public var webVaultURL: URL
 
     public static let offline = VaultwardenStatus(
         isVaultwardenOnline: false,
-        isCaddyOnline: false,
-        syncGate: .unavailable,
         fido2PatchState: .extensionMissing,
         managedLoginPatched: false,
         webVaultURL: URL(string: VaultwardenConfig.defaultServerURL)!
@@ -64,25 +44,16 @@ public enum VaultwardenService {
     public static let webVaultURL = URL(string: VaultwardenConfig.defaultServerURL)!
     public static let fido2PatchMarker = BitwardenPatcher.fido2Marker
 
-    /// Optional legacy directory checked ONLY if user has not configured custom sync-gate commands.
-    private static var legacyBaseDirectory: URL? {
-        let path = ProcessInfo.processInfo.environment["ANYBROWSER_VAULTWARDEN_DIR"]
-            ?? "/Users/tjs/Documents/vault-lab/experiments/vaultwarden"
-        let url = URL(fileURLWithPath: path, isDirectory: true)
-        return FileManager.default.fileExists(atPath: url.path) ? url : nil
-    }
-
     public static func serverURL(in storage: URL?) -> URL {
         guard let storage else { return webVaultURL }
         return VaultwardenConfig.load(in: storage).normalizedServerURL
     }
 
-    /// Probes Vaultwarden HTTP `/alive`, Bitwarden patch state, and optional sync gate status.
+    /// Probes Vaultwarden HTTP `/alive` and checks Bitwarden pure-Swift patch state.
     public static func checkStatus(storage: URL?) async -> VaultwardenStatus {
         let config = storage.map { VaultwardenConfig.load(in: $0) } ?? VaultwardenConfig()
         let url = config.normalizedServerURL
         let online = await probeAlive(serverURL: url)
-        let gate = readSyncGateState(config: config)
         let patch = checkPatchState(storage: storage)
         let fido2State: VaultwardenStatus.Fido2PatchState
         if !patch.extensionPresent {
@@ -94,8 +65,6 @@ public enum VaultwardenService {
         }
         return VaultwardenStatus(
             isVaultwardenOnline: online,
-            isCaddyOnline: online,
-            syncGate: gate,
             fido2PatchState: fido2State,
             managedLoginPatched: patch.managedLoginPatched,
             webVaultURL: url
@@ -153,8 +122,11 @@ public enum VaultwardenService {
         guard !cleanEmail.isEmpty, cleanEmail.contains("@") else {
             throw ProfileError.invalid("请输入有效的 Vaultwarden 账号邮箱。")
         }
-        guard !password.isEmpty else {
-            throw ProfileError.invalid("请输入该账号的主密码。")
+        let cleanPassword = password.trimmingCharacters(in: .whitespacesAndNewlines)
+        let unified = VaultwardenAccountStore.unifiedPassword(in: storage)
+        let effectivePassword = cleanPassword.isEmpty ? (unified ?? "") : cleanPassword
+        guard !effectivePassword.isEmpty else {
+            throw ProfileError.invalid("请输入该账号的主密码，或先在 Vaultwarden 设置中配置统一主密码。")
         }
         let record = VaultwardenAccountRecord(
             email: cleanEmail,
@@ -164,7 +136,11 @@ public enum VaultwardenService {
             userId: nil,
             createdAt: ISO8601DateFormatter().string(from: Date())
         )
-        try VaultwardenAccountStore.save(record, password: password, for: profile.id, in: storage)
+        let perProfileOverride: String? = cleanPassword.isEmpty ? nil : cleanPassword
+        if perProfileOverride == nil {
+            VaultwardenAccountStore.deletePassword(for: profile.id, in: storage)
+        }
+        try VaultwardenAccountStore.save(record, password: perProfileOverride, for: profile.id, in: storage)
 
         let userDataDir = storage
             .appendingPathComponent("Profiles", isDirectory: true)
@@ -186,14 +162,16 @@ public enum VaultwardenService {
         if VaultwardenAccountStore.record(for: profile.id, in: storage) == nil
             || VaultwardenAccountStore.password(for: profile.id, in: storage) == nil {
             let identity = VaultwardenClient.makeAccountIdentity(for: profile)
-            let password = VaultwardenClient.generateRandomPassword()
+            let unified = VaultwardenAccountStore.unifiedPassword(in: storage)
+            let password = (unified?.isEmpty == false) ? unified! : VaultwardenClient.generateRandomPassword()
             let record = try await VaultwardenClient.registerAccount(
                 serverURL: serverURL,
                 email: identity.email,
                 name: identity.displayName,
                 password: password
             )
-            try VaultwardenAccountStore.save(record, password: password, for: profile.id, in: storage)
+            let perProfilePassword = (unified?.isEmpty == false) ? nil : password
+            try VaultwardenAccountStore.save(record, password: perProfilePassword, for: profile.id, in: storage)
         }
 
         let userDataDir = storage
@@ -208,6 +186,50 @@ public enum VaultwardenService {
         return "已准备好自动登录配置，启动此 Profile 后 Bitwarden 将自动登录并解锁。"
     }
 
+    /// Losslessly rotates all existing Profile Vaultwarden accounts to the configured unified master password.
+    public static func unifyExistingAccountPasswords(storage: URL) async throws -> String {
+        guard let unified = VaultwardenAccountStore.unifiedPassword(in: storage), !unified.isEmpty else {
+            throw ProfileError.invalid("请先在上方填写并保存「全局统一主密码」。")
+        }
+        let serverURL = VaultwardenConfig.load(in: storage).normalizedServerURL
+        VaultwardenAccountStore.importAllLegacyMappingsIfPresent(in: storage)
+        let all = VaultwardenAccountStore.loadAll(in: storage)
+        guard !all.isEmpty else {
+            return "当前没有需要改密的已有账号。"
+        }
+
+        var rotated = 0
+        var alreadyUnified = 0
+        var failed: [String] = []
+
+        for (rawID, record) in all.sorted(by: { $0.value.email < $1.value.email }) {
+            guard let uuid = UUID(uuidString: rawID) else { continue }
+            let oldPassword = VaultwardenAccountStore.password(for: uuid, in: storage) ?? ""
+            do {
+                let didRotate = try await VaultwardenClient.changeMasterPassword(
+                    serverURL: serverURL,
+                    email: record.email,
+                    oldPassword: oldPassword,
+                    newPassword: unified
+                )
+                VaultwardenAccountStore.deletePassword(for: uuid, in: storage)
+                if didRotate {
+                    rotated += 1
+                } else {
+                    alreadyUnified += 1
+                }
+            } catch {
+                failed.append("\(record.email)：\(error.localizedDescription)")
+            }
+        }
+
+        var summary = "批量改密完成：已改为统一密码 \(rotated) 个，原本已是统一密码 \(alreadyUnified) 个"
+        if !failed.isEmpty {
+            summary += "，失败 \(failed.count) 个（\(failed.prefix(2).joined(separator: "；"))）"
+        }
+        return summary + "。"
+    }
+
     /// Applies both pure-Swift patches (FIDO2 silent confirm + managed-config auto-login)
     /// to the shared Bitwarden extension. Zero Node.js dependency.
     @discardableResult
@@ -215,40 +237,6 @@ public enum VaultwardenService {
         let extDir = SharedExtensions.directory(named: SharedExtensions.bitwardenName, in: storage)
         _ = try BitwardenPatcher.patchIfNeeded(in: extDir)
         return "已为共享 Bitwarden 扩展应用 FIDO2 无感补丁与托管自动登录补丁。"
-    }
-
-    /// Opens the optional external sync gate (for mobile sync) using configured or detected command.
-    public static func openSyncGate(minutes: Int = 2, storage: URL? = nil) async throws -> String {
-        let config = storage.map { VaultwardenConfig.load(in: $0) } ?? VaultwardenConfig()
-        let custom = config.syncGateOpenCommand.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !custom.isEmpty {
-            return try await runShellCommand(custom, timeout: 20)
-        }
-        guard let legacy = legacyBaseDirectory else {
-            throw ProfileError.invalid("未配置外部同步闸门命令。")
-        }
-        let script = legacy.appendingPathComponent("scripts/gate-open.sh").path
-        guard FileManager.default.isExecutableFile(atPath: script) else {
-            throw ProfileError.invalid("未找到开闸脚本：\(script)")
-        }
-        return try await runProcess(arguments: ["bash", script, String(max(1, min(minutes, 15)))], timeout: 20)
-    }
-
-    /// Closes the optional external sync gate.
-    public static func closeSyncGate(storage: URL? = nil) async throws -> String {
-        let config = storage.map { VaultwardenConfig.load(in: $0) } ?? VaultwardenConfig()
-        let custom = config.syncGateCloseCommand.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !custom.isEmpty {
-            return try await runShellCommand(custom, timeout: 20)
-        }
-        guard let legacy = legacyBaseDirectory else {
-            throw ProfileError.invalid("未配置外部同步闸门命令。")
-        }
-        let script = legacy.appendingPathComponent("scripts/gate-close.sh").path
-        guard FileManager.default.isExecutableFile(atPath: script) else {
-            throw ProfileError.invalid("未找到关闸脚本：\(script)")
-        }
-        return try await runProcess(arguments: ["bash", script], timeout: 20)
     }
 
     // MARK: - Private helpers
@@ -269,66 +257,5 @@ public enum VaultwardenService {
         } catch {
             return false
         }
-    }
-
-    private static func isPidFileAlive(_ pidFile: URL) -> Bool {
-        guard let raw = try? String(contentsOf: pidFile, encoding: .utf8)
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-              let pid = pid_t(raw), pid > 0 else {
-            return false
-        }
-        return kill(pid, 0) == 0 || errno == EPERM
-    }
-
-    private static func readSyncGateState(config: VaultwardenConfig) -> VaultwardenStatus.SyncGate {
-        if !config.syncGateOpenCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return .closed
-        }
-        guard let legacy = legacyBaseDirectory else { return .unavailable }
-        let runDirectory = legacy.appendingPathComponent("run", isDirectory: true)
-        let openScript = legacy.appendingPathComponent("scripts/gate-open.sh")
-        guard FileManager.default.isExecutableFile(atPath: openScript.path) else { return .unavailable }
-        let tunnelAlive = isPidFileAlive(runDirectory.appendingPathComponent("tunnel.pid"))
-            || isPidFileAlive(runDirectory.appendingPathComponent("cloudflared.pid"))
-        guard tunnelAlive else { return .closed }
-        let expiresFile = runDirectory.appendingPathComponent("gate-expires-at")
-        let expires = (try? String(contentsOf: expiresFile, encoding: .utf8))
-            .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 0
-        let remaining = max(0, expires - Int(Date().timeIntervalSince1970))
-        return .open(remainingSeconds: remaining)
-    }
-
-    private static func runShellCommand(_ command: String, timeout: TimeInterval) async throws -> String {
-        try await runProcess(arguments: ["zsh", "-lc", command], timeout: timeout)
-    }
-
-    private static func runProcess(arguments: [String], timeout: TimeInterval) async throws -> String {
-        try await Task.detached(priority: .utility) {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-            process.arguments = arguments
-            let stdout = Pipe()
-            let stderr = Pipe()
-            process.standardInput = FileHandle.nullDevice
-            process.standardOutput = stdout
-            process.standardError = stderr
-            try process.run()
-            let deadline = Date().addingTimeInterval(timeout)
-            while process.isRunning && Date() < deadline {
-                try await Task.sleep(nanoseconds: 100_000_000)
-            }
-            if process.isRunning {
-                process.terminate()
-                throw ProfileError.invalid("命令执行超时。")
-            }
-            let outText = String(decoding: stdout.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let errText = String(decoding: stderr.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard process.terminationStatus == 0 else {
-                throw ProfileError.invalid(errText.isEmpty ? (outText.isEmpty ? "命令执行失败（退出码 \(process.terminationStatus)）。" : outText) : errText)
-            }
-            return outText
-        }.value
     }
 }
