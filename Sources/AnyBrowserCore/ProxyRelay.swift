@@ -124,6 +124,7 @@ public final class ProxyRelay: @unchecked Sendable {
 
     deinit {
         leaseTimer?.cancel()
+        dohResolver?.invalidate()
         listener?.cancel()
     }
 

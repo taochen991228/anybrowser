@@ -17,6 +17,7 @@ final class DoHResolver: @unchecked Sendable {
     private let lock = NSLock()
     private var cache: [String: CacheEntry] = [:]
     private var inFlight: [String: [((String?) -> Void)]] = [:]
+    private var sharedSession: (port: Int, session: URLSession)?
     private let queue = DispatchQueue(label: "anybrowser.relay.doh", attributes: .concurrent)
 
     init?(urlString: String, timeout: TimeInterval = 8, proxyPortProvider: @escaping @Sendable () -> Int?) {
@@ -30,6 +31,47 @@ final class DoHResolver: @unchecked Sendable {
         self.endpoint = url
         self.timeout = max(2, min(timeout, 20))
         self.proxyPortProvider = proxyPortProvider
+    }
+
+    deinit {
+        invalidate()
+    }
+
+    func invalidate() {
+        lock.lock()
+        let current = sharedSession
+        sharedSession = nil
+        lock.unlock()
+        current?.session.invalidateAndCancel()
+    }
+
+    private func session(for port: Int) -> URLSession {
+        lock.lock()
+        if let existing = sharedSession, existing.port == port {
+            lock.unlock()
+            return existing.session
+        }
+        let old = sharedSession
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = timeout
+        config.timeoutIntervalForResource = timeout
+        config.httpCookieAcceptPolicy = .never
+        config.httpShouldSetCookies = false
+        config.urlCache = nil
+        config.httpMaximumConnectionsPerHost = 4
+        config.connectionProxyDictionary = [
+            kCFNetworkProxiesHTTPEnable as String: 1,
+            kCFNetworkProxiesHTTPProxy as String: "127.0.0.1",
+            kCFNetworkProxiesHTTPPort as String: port,
+            kCFNetworkProxiesHTTPSEnable as String: 1,
+            kCFNetworkProxiesHTTPSProxy as String: "127.0.0.1",
+            kCFNetworkProxiesHTTPSPort as String: port,
+        ]
+        let created = URLSession(configuration: config)
+        sharedSession = (port, created)
+        lock.unlock()
+        old?.session.invalidateAndCancel()
+        return created
     }
 
     static func isIPLiteral(_ host: String) -> Bool {
@@ -80,21 +122,7 @@ final class DoHResolver: @unchecked Sendable {
             return
         }
 
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = timeout
-        config.timeoutIntervalForResource = timeout
-        config.httpCookieAcceptPolicy = .never
-        config.httpShouldSetCookies = false
-        config.urlCache = nil
-        config.connectionProxyDictionary = [
-            kCFNetworkProxiesHTTPEnable as String: 1,
-            kCFNetworkProxiesHTTPProxy as String: "127.0.0.1",
-            kCFNetworkProxiesHTTPPort as String: port,
-            kCFNetworkProxiesHTTPSEnable as String: 1,
-            kCFNetworkProxiesHTTPSProxy as String: "127.0.0.1",
-            kCFNetworkProxiesHTTPSPort as String: port,
-        ]
-        let session = URLSession(configuration: config)
+        let session = self.session(for: port)
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
         request.httpBody = wireQuery
@@ -102,7 +130,6 @@ final class DoHResolver: @unchecked Sendable {
         request.setValue("application/dns-message", forHTTPHeaderField: "Accept")
 
         let task = session.dataTask(with: request) { [weak self] data, response, _ in
-            defer { session.finishTasksAndInvalidate() }
             guard let self,
                   let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
                   let data, let answer = Self.decodeFirstARecord(from: data) else {
@@ -117,7 +144,7 @@ final class DoHResolver: @unchecked Sendable {
     private func finish(host: String, ip: String?, ttl: Int) {
         lock.lock()
         if let ip {
-            let clamped = max(30, min(ttl, 300))
+            let clamped = max(60, min(ttl, 600))
             cache[host] = CacheEntry(ip: ip, expiresAt: Date().addingTimeInterval(TimeInterval(clamped)))
             if cache.count > 1024 {
                 let now = Date()
