@@ -116,6 +116,7 @@ struct WorkbenchCard<Content: View>: View {
         VStack(alignment: .leading, spacing: 16) {
             content
         }
+        .fullRowDisclosure()
         .padding(20)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background {
@@ -220,5 +221,48 @@ struct WorkbenchSheet<Content: View>: View {
         .frame(width: width)
         .background(WorkbenchPalette.workspace)
         .foregroundColor(WorkbenchPalette.ink)
+        .fullRowDisclosure()
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func fullRowDisclosure() -> some View {
+        if #available(macOS 13.0, *) {
+            self.disclosureGroupStyle(FullRowDisclosureStyle())
+        } else {
+            self
+        }
+    }
+}
+
+/// Makes the entire DisclosureGroup header row (chevron + label + trailing space) clickable on macOS.
+@available(macOS 13.0, *)
+struct FullRowDisclosureStyle: DisclosureGroupStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    configuration.isExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(WorkbenchPalette.muted)
+                        .rotationEffect(.degrees(configuration.isExpanded ? 90 : 0))
+                        .frame(width: 12, height: 12)
+                    configuration.label
+                    Spacer(minLength: 0)
+                }
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if configuration.isExpanded {
+                configuration.content
+            }
+        }
     }
 }
