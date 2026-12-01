@@ -758,7 +758,8 @@ extension AutomationHTTP {
             profiles = try ProfileLibrary.batch(
                 ProfileLibrary.BatchRequest(count: count, prefix: prefix, preset: creation.preset, proxy: ""),
                 existingNames: Set(store.profiles.map(\.name)), takenPorts: store.takenPorts, takenSeeds: store.takenSeeds,
-                takenCombinations: store.takenScreenFontCombinations)
+                takenCombinations: store.takenScreenFontCombinations,
+                defaultLaunch: SharedExtensions.defaultLaunchOptions(in: store.directory))
         } catch {
             throw Failure.invalid(error.localizedDescription)
         }

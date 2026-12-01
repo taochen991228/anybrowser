@@ -17,8 +17,9 @@ struct Workspace: View {
                 .frame(width: 1)
                 .accessibilityHidden(true)
             VStack(spacing: 0) {
-                if let draft = Binding($workbench.draft) {
-                    profileHeader(draft.wrappedValue.profile)
+                if let current = workbench.draft {
+                    let draft = draftBinding(fallback: current)
+                    profileHeader(current.profile)
                     Rectangle().fill(WorkbenchPalette.rule).frame(height: 1)
                     detail(draft)
                 } else {
@@ -399,6 +400,25 @@ struct Workspace: View {
         }
         .padding(12)
         .background(WorkbenchPalette.iconSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    /// Non-force-unwrapping binding to `workbench.draft`.
+    /// `Binding($workbench.draft)` projects through `ForceUnwrapping`, which traps if a child
+    /// view updates its `@Binding` in the same AttributeGraph pass that sets `workbench.draft`
+    /// to `nil` (for example, when removing or trashing the last Profile).
+    private func draftBinding(fallback: ProfileDraft) -> Binding<ProfileDraft> {
+        Binding(
+            get: {
+                if let live = workbench.draft, live.profile.id == fallback.profile.id {
+                    return live
+                }
+                return fallback
+            },
+            set: { updated in
+                guard workbench.draft?.profile.id == fallback.profile.id else { return }
+                workbench.draft = updated
+            }
+        )
     }
 
     private var showNavigationAlert: Binding<Bool> { Binding(showing: $workbench.pendingDestination) }

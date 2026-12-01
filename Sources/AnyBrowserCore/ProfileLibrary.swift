@@ -315,7 +315,8 @@ public enum ProfileLibrary {
     /// the ports, seeds and display and font combinations taken here or by an earlier Profile.
     public static func batch(_ request: BatchRequest, existingNames: Set<String>,
                              takenPorts: Set<Int>, takenSeeds: Set<Int>,
-                             takenCombinations: Set<ScreenFontCombination> = []) throws -> [BrowserProfile] {
+                             takenCombinations: Set<ScreenFontCombination> = [],
+                             defaultLaunch: LaunchOptions = LaunchOptions(loadPasskeyBox: false)) throws -> [BrowserProfile] {
         guard (1...maxBatch).contains(request.count) else {
             throw ProfileError.invalid("数量须为 1–\(maxBatch)。")
         }
@@ -337,7 +338,7 @@ public enum ProfileLibrary {
             freshCombination(in: &fingerprint, excluding: combinations)
             let profile = try BrowserProfile(name: "\(prefix) \(index)", port: freePort(excluding: ports),
                                              fingerprint: fingerprint, proxy: request.proxy,
-                                             group: request.group).validated()
+                                             group: request.group, launch: defaultLaunch).validated()
             names.insert(profile.name)
             ports.insert(profile.port)
             seeds.insert(profile.fingerprint.seed)
@@ -604,7 +605,8 @@ extension ProfileStore {
     public func saveBatch(_ request: ProfileLibrary.BatchRequest) throws -> [BrowserProfile] {
         let batch = try ProfileLibrary.batch(request, existingNames: Set(profiles.map(\.name)),
                                              takenPorts: takenPorts, takenSeeds: takenSeeds,
-                                             takenCombinations: takenScreenFontCombinations)
+                                             takenCombinations: takenScreenFontCombinations,
+                                             defaultLaunch: SharedExtensions.defaultLaunchOptions(in: directory))
         try saveAll(batch)
         return batch
     }

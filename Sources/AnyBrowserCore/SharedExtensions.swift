@@ -33,6 +33,19 @@ public struct SharedExtension: Identifiable, Equatable, Sendable {
 /// for the extension behind, and a new version could no longer be added once for every Profile; the
 /// README and the library sheet point to CRX files, or one extension directory per Profile, instead.
 public enum SharedExtensions {
+    public static let bitwardenName = "Bitwarden Password Manager"
+    public static let bitwardenExtensionID = "nngceckbapebfimnlniiiahkandclblb"
+
+    /// Default launch options for newly created Profiles: Passkey Box disabled, and the shared
+    /// Bitwarden extension pre-selected whenever it is present in the shared library.
+    public static func defaultLaunchOptions(in storage: URL) -> LaunchOptions {
+        var shared: [String] = []
+        if problem(with: bitwardenName, in: storage) == nil {
+            shared.append(bitwardenName)
+        }
+        return LaunchOptions(loadPasskeyBox: false, sharedExtensions: shared)
+    }
+
     public static func root(in storage: URL) -> URL {
         storage.appendingPathComponent("Extensions", isDirectory: true)
             .appendingPathComponent("Shared", isDirectory: true)

@@ -331,6 +331,7 @@ public final class BrowserRuntime: ObservableObject {
                 }
             }
             DefaultBookmarksSeeder.seedIfNeeded(userDataDirectory: directory)
+            await BitwardenProfileSeeder.prepareIfNeeded(profile: profile, storage: storage, userDataDirectory: directory)
             let arguments = launchArguments(profile, directory: directory, relayPort: relay?.receipt.port)
                 + (overrides.headless ? ["--headless=new"] : []) + extraArguments
             let child = Process()

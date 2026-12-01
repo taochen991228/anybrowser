@@ -280,6 +280,7 @@ public final class ProfileStore: ObservableObject {
         // so a new one moves off the combinations in use.
         ProfileLibrary.freshCombination(in: &fingerprint, excluding: takenScreenFontCombinations)
         return BrowserProfile(name: "Profile \(index)", port: port, fingerprint: fingerprint,
+                              launch: SharedExtensions.defaultLaunchOptions(in: directory),
                               deviceIdentity: DeviceIdentity.mint())
     }
 
