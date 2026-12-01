@@ -3,8 +3,7 @@ import AppKit
 import SwiftUI
 
 /// Profile editor card showing the Profile's isolated Vaultwarden / Bitwarden Passkey identity,
-/// seed status, and one-click reseed/repair action. Falls back to showing legacy Passkey Box
-/// settings in a collapsible group only when `loadPasskeyBox` is enabled on the Profile.
+/// managed-config auto-login status, one-click reset, and manual account binding.
 struct BitwardenIdentityCard: View {
     @Binding var draft: ProfileDraft
     @ObservedObject var workbench: Workbench
@@ -12,6 +11,9 @@ struct BitwardenIdentityCard: View {
     @State private var info: ProfileBitwardenInfo?
     @State private var reseeding = false
     @State private var feedback: (text: String, isError: Bool)?
+    @State private var showManualBind = false
+    @State private var bindEmail = ""
+    @State private var bindPassword = ""
     @State private var showLegacyPasskeyBox = false
 
     private var isRunning: Bool {
@@ -56,14 +58,14 @@ struct BitwardenIdentityCard: View {
             }
 
             if let seededAt = info?.seededAt, !seededAt.isEmpty {
-                Text("预置时间：\(seededAt)")
+                Text("绑定时间：\(seededAt)")
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundColor(WorkbenchPalette.muted)
             }
 
             if !draft.profile.launch.sharedExtensions.contains(SharedExtensions.bitwardenName) {
                 HStack(spacing: 8) {
-                    Label("此 Profile 尚未勾选共享 Bitwarden 扩展，启动时不会自动预置通行密钥库。", systemImage: "exclamationmark.triangle")
+                    Label("此 Profile 尚未勾选共享 Bitwarden 扩展，启动时不会自动登录通行密钥库。", systemImage: "exclamationmark.triangle")
                         .font(.system(size: 12))
                         .foregroundColor(WorkbenchPalette.amber)
                         .fixedSize(horizontal: false, vertical: true)
@@ -76,15 +78,15 @@ struct BitwardenIdentityCard: View {
                 }
             } else {
                 HStack(spacing: 8) {
-                    Button(reseeding ? "正在预置…" : (info?.isSeeded == true ? "修复 / 重新预置登录态" : "立即预置账号")) {
+                    Button(reseeding ? "正在准备…" : (info?.isSeeded == true ? "重置并重新自动登录" : "自动建号并准备登录")) {
                         reseed()
                     }
                     .buttonStyle(WorkbenchButtonStyle(.neutral))
                     .disabled(reseeding || isRunning || workbench.store == nil)
-                    .help(isRunning ? "请先停止此 Profile 再修复 Bitwarden 登录态" : "调用本地 Vaultwarden 自动建号并写入离线免密登录态")
+                    .help(isRunning ? "请先停止此 Profile 再重置 Bitwarden 登录态" : "通过 managed-config.json 让 Bitwarden 扩展在下次启动时自动登录并解锁")
 
                     Button("打开 Web Vault") {
-                        NSWorkspace.shared.open(VaultwardenService.webVaultURL)
+                        NSWorkspace.shared.open(VaultwardenService.serverURL(in: workbench.store?.directory))
                     }
                     .buttonStyle(WorkbenchButtonStyle(.quiet))
 
@@ -96,10 +98,31 @@ struct BitwardenIdentityCard: View {
                         Image(systemName: "arrow.clockwise")
                     }
                     .buttonStyle(WorkbenchButtonStyle(.quiet))
-                    .help("刷新预置状态")
+                    .help("刷新状态")
                 }
 
-                Text("每个 Profile 在首次启动前会自动在本地 Vaultwarden 创建独立账号并写入离线免密登录态（vaultTimeout = never），通行密钥与密码完全物理隔离。")
+                DisclosureGroup("手动绑定已有 Vaultwarden 账号", isExpanded: $showManualBind) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        TextField("账号邮箱（如 103-1@vw.local）", text: $bindEmail)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12, design: .monospaced))
+                        SecureField("主密码（仅加密存入 macOS 钥匙串）", text: $bindPassword)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12))
+                        HStack {
+                            Button("保存并准备自动登录") {
+                                manualBind()
+                            }
+                            .buttonStyle(WorkbenchButtonStyle(.neutral))
+                            .disabled(reseeding || isRunning || workbench.store == nil)
+                            Spacer()
+                        }
+                    }
+                    .padding(.top, 6)
+                }
+                .font(.system(size: 12, weight: .medium))
+
+                Text("主密码加密保存在系统钥匙串；首次启动时通过临时 managed-config.json 交给 Bitwarden 扩展自行登录解锁，完成后自动清理该临时文件。")
                     .font(.system(size: 12))
                     .foregroundColor(WorkbenchPalette.muted)
                     .fixedSize(horizontal: false, vertical: true)
@@ -128,6 +151,8 @@ struct BitwardenIdentityCard: View {
         .onAppear { refreshInfo() }
         .onChange(of: draft.profile.id) { _ in
             feedback = nil
+            bindEmail = ""
+            bindPassword = ""
             refreshInfo()
         }
         .onChange(of: draft.profile.launch.sharedExtensions) { _ in refreshInfo() }
@@ -136,9 +161,10 @@ struct BitwardenIdentityCard: View {
     private var statusTitle: String {
         guard let info else { return "正在读取状态…" }
         if !info.isBitwardenEnabled { return "未启用 Bitwarden" }
-        if info.isSeeded { return "已预置免密登录态" }
-        if info.hasExtensionStorage { return "已存在扩展数据（未在映射表中）" }
-        return "待首次启动自动预置"
+        if info.hasExtensionStorage && info.email != nil { return "已登录免密态" }
+        if info.hasPendingManagedConfig && info.email != nil { return "已就绪（启动后自动登录）" }
+        if info.hasExtensionStorage { return "已存在扩展数据（未绑定邮箱）" }
+        return "待首次启动自动配置"
     }
 
     private var statusColor: Color {
@@ -151,6 +177,9 @@ struct BitwardenIdentityCard: View {
     private func refreshInfo() {
         guard let storage = workbench.store?.directory else { return }
         info = VaultwardenService.profileInfo(profile: draft.profile, storage: storage)
+        if bindEmail.isEmpty, let existing = info?.email {
+            bindEmail = existing
+        }
     }
 
     private func reseed() {
@@ -160,9 +189,36 @@ struct BitwardenIdentityCard: View {
         let profile = draft.profile
         Task { @MainActor in
             do {
-                _ = try await VaultwardenService.reseedProfile(profile: profile, storage: storage, force: true)
+                let message = try await VaultwardenService.reseedProfile(profile: profile, storage: storage, force: true)
                 refreshInfo()
-                feedback = ("已成功预置并写入免密登录态。", false)
+                feedback = (message, false)
+            } catch {
+                feedback = (error.localizedDescription, true)
+            }
+            reseeding = false
+        }
+    }
+
+    private func manualBind() {
+        guard let storage = workbench.store?.directory else { return }
+        reseeding = true
+        feedback = nil
+        let profile = draft.profile
+        let email = bindEmail
+        let password = bindPassword
+        Task { @MainActor in
+            do {
+                try await VaultwardenService.bindAccount(
+                    email: email,
+                    password: password,
+                    for: profile,
+                    storage: storage,
+                    resetStorage: true
+                )
+                bindPassword = ""
+                showManualBind = false
+                refreshInfo()
+                feedback = ("已绑定账号 \(email)，下次启动此 Profile 时将自动登录并解锁。", false)
             } catch {
                 feedback = (error.localizedDescription, true)
             }

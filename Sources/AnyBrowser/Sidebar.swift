@@ -374,7 +374,7 @@ struct LibrarySidebar: View {
         let summary: String = {
             guard status.isVaultwardenOnline else { return "未运行" }
             switch status.syncGate {
-            case .closed: return "本地在线"
+            case .closed, .unavailable: return "在线"
             case .open(let remaining):
                 let mins = remaining / 60
                 let secs = remaining % 60

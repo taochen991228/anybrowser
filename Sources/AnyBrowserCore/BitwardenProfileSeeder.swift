@@ -1,71 +1,33 @@
 import Foundation
 
-/// Ensures profiles using the shared Bitwarden extension get the Bitwarden icon pinned in the
-/// toolbar and, on first launch when no extension state exists yet, invokes the local offline
-/// Vaultwarden auto-seeder so the extension opens already logged in and unlocked.
+/// Ensures profiles using Bitwarden get the icon pinned in the toolbar, the locked Bitwarden
+/// extension prepared with pure-Swift FIDO2 + managed-config patches, and a one-time
+/// `managed-config.json` before first login (automatically removed once Chromium persists state).
 public enum BitwardenProfileSeeder {
-    private static let defaultSeederScript =
-        "/Users/tjs/Documents/vault-lab/experiments/vaultwarden/scripts/auto-seed-profile.sh"
-
-    /// Runs before Chromium starts. Never throws or blocks normal launches if Vaultwarden is absent.
+    /// Runs before Chromium starts. Never throws or blocks normal launches.
     public static func prepareIfNeeded(profile: BrowserProfile, storage: URL, userDataDirectory: URL) async {
         guard profile.launch.sharedExtensions.contains(SharedExtensions.bitwardenName) else { return }
 
-        let defaultDir = userDataDirectory.appendingPathComponent("Default", isDirectory: true)
-        try? FileManager.default.createDirectory(at: defaultDir, withIntermediateDirectories: true,
-                                                 attributes: [.posixPermissions: 0o700])
-        ensureExtensionPinned(in: defaultDir.appendingPathComponent("Preferences"),
-                              extensionID: SharedExtensions.bitwardenExtensionID)
-
-        let extStorage = defaultDir
-            .appendingPathComponent("Local Extension Settings", isDirectory: true)
-            .appendingPathComponent(SharedExtensions.bitwardenExtensionID, isDirectory: true)
-        guard !FileManager.default.fileExists(atPath: extStorage.path) else { return }
-
-        guard shouldRunAutoSeeder(storage: storage),
-              let scriptPath = resolvedSeederScript() else { return }
-
-        await Task.detached(priority: .utility) {
-            runSeeder(scriptPath: scriptPath, profileID: profile.id.uuidString.lowercased(),
-                      profileName: profile.name, userDataDirectory: userDataDirectory.path)
-        }.value
-    }
-
-    /// Only auto-seeds real Application Support profiles (or when explicitly enabled via env),
-    /// keeping temporary unit-test storage directories completely isolated and fast.
-    private static func shouldRunAutoSeeder(storage: URL) -> Bool {
         let env = ProcessInfo.processInfo.environment
-        if env["ANYBROWSER_DISABLE_BITWARDEN_AUTOSEED"] == "1" { return false }
-        if env["ANYBROWSER_ENABLE_BITWARDEN_AUTOSEED"] == "1" { return true }
-        return storage.path.contains("/Library/Application Support/AnyBrowser")
-    }
-
-    private static func resolvedSeederScript() -> String? {
-        let candidate = ProcessInfo.processInfo.environment["ANYBROWSER_BITWARDEN_SEEDER"] ?? defaultSeederScript
-        guard FileManager.default.isExecutableFile(atPath: candidate) else { return nil }
-        return candidate
-    }
-
-    private static func runSeeder(scriptPath: String, profileID: String, profileName: String,
-                                  userDataDirectory: String) {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = ["bash", scriptPath, profileID, profileName, userDataDirectory]
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        do {
-            try process.run()
-            let deadline = Date().addingTimeInterval(45)
-            while process.isRunning && Date() < deadline {
-                Thread.sleep(forTimeInterval: 0.1)
-            }
-            if process.isRunning {
-                process.terminate()
-            }
-        } catch {
-            // Best-effort seeder: never abort browser startup.
+        if env["ANYBROWSER_DISABLE_BITWARDEN_AUTOSEED"] == "1" {
+            let defaultDir = userDataDirectory.appendingPathComponent("Default", isDirectory: true)
+            try? FileManager.default.createDirectory(
+                at: defaultDir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            ensureExtensionPinned(
+                in: defaultDir.appendingPathComponent("Preferences"),
+                extensionID: SharedExtensions.bitwardenExtensionID
+            )
+            return
         }
+
+        await BitwardenInstall.prepare(
+            for: profile,
+            in: storage,
+            userDataDirectory: userDataDirectory
+        )
     }
 
     /// Appends `extensionID` to `Default/Preferences -> extensions.pinned_extensions` if missing.

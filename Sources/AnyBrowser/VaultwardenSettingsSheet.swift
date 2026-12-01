@@ -2,11 +2,12 @@ import AnyBrowserCore
 import AppKit
 import SwiftUI
 
-/// Local Vaultwarden & Bitwarden Passkey status, sync-gate control, FIDO2 patch status,
-/// and a collapsible entry to legacy Passkey Box settings.
+/// Decoupled Vaultwarden & Bitwarden Passkey settings sheet:
+/// configurable server URL, pure-Swift extension patch status, and optional mobile sync-gate controls.
 struct VaultwardenSettingsSheet: View {
     @ObservedObject var workbench: Workbench
     @Environment(\.dismiss) private var dismiss
+    @State private var serverURLInput = VaultwardenConfig.defaultServerURL
     @State private var busyAction: String?
     @State private var feedback: (text: String, isError: Bool)?
     @State private var showLegacyPasskeyBox = false
@@ -16,25 +17,44 @@ struct VaultwardenSettingsSheet: View {
     var body: some View {
         WorkbenchSheet(
             title: "Vaultwarden 与通行密钥",
-            caption: "所有新建 Profile 默认使用共享 Bitwarden 扩展连接本机 Vaultwarden（127.0.0.1:18222），首次启动时自动创建独立隔离账号并离线热加载免密登录态。",
-            width: 480
+            caption: "AnyBrowser 内置管理 Bitwarden 扩展补丁与账号凭据（主密码存系统钥匙串），不再依赖外部脚本或 LevelDB 注入。",
+            width: 500
         ) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Vaultwarden 服务器地址")
+                    .font(.system(size: 12, weight: .medium))
+                HStack(spacing: 8) {
+                    TextField("http://127.0.0.1:18222", text: $serverURLInput)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12, design: .monospaced))
+                    Button("保存地址") {
+                        saveServerURL()
+                    }
+                    .buttonStyle(WorkbenchButtonStyle(.neutral))
+                    .disabled(busyAction != nil || workbench.store == nil)
+                }
+            }
+            .padding(12)
+            .fieldSurface()
+
             VStack(alignment: .leading, spacing: 12) {
                 statusRow(
-                    title: "本机 Vaultwarden",
-                    detail: status.isVaultwardenOnline ? "运行中 (127.0.0.1:18222)" : "未运行",
+                    title: "Vaultwarden 服务",
+                    detail: status.isVaultwardenOnline ? "在线 (\(status.webVaultURL.absoluteString))" : "未连接",
                     color: status.isVaultwardenOnline ? WorkbenchPalette.green : WorkbenchPalette.amber
                 )
                 statusRow(
-                    title: "公网同步闸门",
-                    detail: gateDescription,
-                    color: status.syncGate.isOpen ? WorkbenchPalette.amber : WorkbenchPalette.green
-                )
-                statusRow(
-                    title: "Bitwarden FIDO2 静默补丁",
+                    title: "Bitwarden 扩展补丁",
                     detail: patchDescription,
                     color: patchColor
                 )
+                if status.syncGate.isAvailable {
+                    statusRow(
+                        title: "手机同步闸门",
+                        detail: gateDescription,
+                        color: status.syncGate.isOpen ? WorkbenchPalette.amber : WorkbenchPalette.green
+                    )
+                }
             }
             .padding(12)
             .fieldSurface()
@@ -46,23 +66,31 @@ struct VaultwardenSettingsSheet: View {
                 .buttonStyle(WorkbenchButtonStyle(.neutral))
                 .disabled(!status.isVaultwardenOnline)
 
-                if status.syncGate.isOpen {
-                    Button(busyAction == "close" ? "正在关闸…" : "立即关闸") {
-                        runGateAction(id: "close") { try await VaultwardenService.closeSyncGate() }
+                if status.syncGate.isAvailable {
+                    if status.syncGate.isOpen {
+                        Button(busyAction == "close" ? "正在关闸…" : "立即关闸") {
+                            runAction(id: "close") {
+                                try await VaultwardenService.closeSyncGate(storage: workbench.store?.directory)
+                            }
+                        }
+                        .buttonStyle(WorkbenchButtonStyle(.primary))
+                        .disabled(busyAction != nil)
+                    } else {
+                        Button(busyAction == "open" ? "正在开闸…" : "开闸同步 2 分钟") {
+                            runAction(id: "open") {
+                                try await VaultwardenService.openSyncGate(minutes: 2, storage: workbench.store?.directory)
+                            }
+                        }
+                        .buttonStyle(WorkbenchButtonStyle(.neutral))
+                        .disabled(busyAction != nil || !status.isVaultwardenOnline)
                     }
-                    .buttonStyle(WorkbenchButtonStyle(.primary))
-                    .disabled(busyAction != nil)
-                } else {
-                    Button(busyAction == "open" ? "正在开闸…" : "开闸同步 2 分钟") {
-                        runGateAction(id: "open") { try await VaultwardenService.openSyncGate(minutes: 2) }
-                    }
-                    .buttonStyle(WorkbenchButtonStyle(.neutral))
-                    .disabled(busyAction != nil || !status.isVaultwardenOnline)
                 }
 
-                if status.fido2PatchState == .unpatched, let storage = workbench.store?.directory {
-                    Button(busyAction == "patch" ? "正在打补丁…" : "启用静默补丁") {
-                        runGateAction(id: "patch") { try await VaultwardenService.applyFido2SilentPatch(storage: storage) }
+                if needsPatch, let storage = workbench.store?.directory {
+                    Button(busyAction == "patch" ? "正在打补丁…" : "应用扩展补丁") {
+                        runAction(id: "patch") {
+                            try await VaultwardenService.applyFido2SilentPatch(storage: storage)
+                        }
                     }
                     .buttonStyle(WorkbenchButtonStyle(.neutral))
                     .disabled(busyAction != nil)
@@ -119,14 +147,23 @@ struct VaultwardenSettingsSheet: View {
             }
         }
         .onAppear {
+            if let storage = workbench.store?.directory {
+                serverURLInput = VaultwardenConfig.load(in: storage).serverURL
+            }
             Task { await workbench.refreshVaultwardenStatus() }
         }
     }
 
+    private var needsPatch: Bool {
+        status.fido2PatchState == .unpatched || (status.fido2PatchState == .patched && !status.managedLoginPatched)
+    }
+
     private var gateDescription: String {
         switch status.syncGate {
+        case .unavailable:
+            return "未配置"
         case .closed:
-            return "已关闭（零外网暴露）"
+            return "已关闭"
         case .open(let remaining):
             let mins = remaining / 60
             let secs = remaining % 60
@@ -136,19 +173,21 @@ struct VaultwardenSettingsSheet: View {
 
     private var patchDescription: String {
         switch status.fido2PatchState {
-        case .patched:
-            return "已启用（create/单凭据 get 自动静默放行）"
-        case .unpatched:
-            return "未启用（注册/登录将弹出确认窗口）"
         case .extensionMissing:
             return "共享扩展库中未找到 Bitwarden"
+        case .patched where status.managedLoginPatched:
+            return "已就绪（FIDO2 无感 + 托管自动登录）"
+        case .patched:
+            return "仅 FIDO2 已打补丁（待补托管自动登录）"
+        case .unpatched:
+            return "未启用（点击下方按钮一键应用）"
         }
     }
 
     private var patchColor: Color {
         switch status.fido2PatchState {
-        case .patched: return WorkbenchPalette.green
-        case .unpatched: return WorkbenchPalette.amber
+        case .patched where status.managedLoginPatched: return WorkbenchPalette.green
+        case .patched, .unpatched: return WorkbenchPalette.amber
         case .extensionMissing: return WorkbenchPalette.muted
         }
     }
@@ -169,18 +208,32 @@ struct VaultwardenSettingsSheet: View {
         }
     }
 
-    private func runGateAction(id: String, action: @escaping () async throws -> String) {
+    private func saveServerURL() {
+        guard let storage = workbench.store?.directory else { return }
+        var config = VaultwardenConfig.load(in: storage)
+        config.serverURL = serverURLInput
+        do {
+            try VaultwardenConfig.save(config, in: storage)
+            serverURLInput = config.normalizedServerURL.absoluteString
+            feedback = ("已保存 Vaultwarden 地址：\(serverURLInput)", false)
+            Task { await workbench.refreshVaultwardenStatus() }
+        } catch {
+            feedback = (error.localizedDescription, true)
+        }
+    }
+
+    private func runAction(id: String, action: @escaping () async throws -> String) {
         busyAction = id
         feedback = nil
         Task { @MainActor in
             do {
-                _ = try await action()
+                let message = try await action()
                 await workbench.refreshVaultwardenStatus()
                 switch id {
-                case "open": feedback = ("公网同步闸门已开启（2 分钟后自动关闭）。", false)
-                case "close": feedback = ("公网同步闸门已关闭。", false)
-                case "patch": feedback = ("已为共享 Bitwarden 扩展应用 FIDO2 静默补丁，重启浏览器后生效。", false)
-                default: feedback = ("操作已完成。", false)
+                case "open": feedback = ("手机同步闸门已开启（2 分钟后自动关闭）。", false)
+                case "close": feedback = ("手机同步闸门已关闭。", false)
+                case "patch": feedback = (message, false)
+                default: feedback = (message.isEmpty ? "操作已完成。" : message, false)
                 }
             } catch {
                 feedback = (error.localizedDescription, true)

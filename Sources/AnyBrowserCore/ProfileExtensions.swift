@@ -47,7 +47,17 @@ enum ProfileExtensions {
         }
         // When two directories hold the same extension ID, Chromium keeps the one listed later, so
         // the Profile's own directories come last and win over a shared copy of the same extension.
-        paths += profile.launch.sharedExtensions.map { SharedExtensions.directory(named: $0, in: storage) }
+        // For Bitwarden, prefer the Profile's isolated copy (carrying its own managed-config.json)
+        // when prepared, falling back to the shared library directory.
+        paths += profile.launch.sharedExtensions.map { name in
+            if name == SharedExtensions.bitwardenName {
+                let isolated = BitwardenInstall.directory(in: storage, for: profile.id)
+                if FileManager.default.fileExists(atPath: isolated.appendingPathComponent("manifest.json").path) {
+                    return isolated
+                }
+            }
+            return SharedExtensions.directory(named: name, in: storage)
+        }
         paths += profile.launch.extensionDirectories.map { URL(fileURLWithPath: $0, isDirectory: true) }
         return paths
     }
