@@ -604,7 +604,10 @@ enum IdentityShim {
             else define(information, key, { get: mark(getter), enumerable: true, configurable: true });
           };
           for (const key of ['effectiveType', 'rtt', 'downlink', 'saveData']) install(key);
-          if (!describe(navigatorPrototype, 'connection') || unpatched(navigatorPrototype, 'connection', true)) {
+          // Only synthesize `navigator.connection` when the host lacks it; replacing an existing
+          // native getter with `Object.create(information)` strips internal slots and breaks
+          // `addEventListener`, `onchange`, and `type` with `TypeError: Illegal invocation`.
+          if (!describe(navigatorPrototype, 'connection')) {
             let instance;
             const getter = describe({
               get connection() {
@@ -612,9 +615,7 @@ enum IdentityShim {
                 return instance;
               },
             }, 'connection').get;
-            const descriptor = describe(navigatorPrototype, 'connection');
-            if (descriptor) replace(navigatorPrototype, 'connection', descriptor, mark(getter), true);
-            else define(navigatorPrototype, 'connection', { get: mark(getter), enumerable: true, configurable: true });
+            define(navigatorPrototype, 'connection', { get: mark(getter), enumerable: true, configurable: true });
           }
         }
       }
@@ -758,7 +759,9 @@ enum IdentityShim {
             const answer = evaluate(text);
             const bound = new Map();
             // A proxy over the native list: values come from the trap, nothing becomes an own key,
-            // and methods (addEventListener) are handed out bound to the real target.
+            // methods (addEventListener) are handed out bound to the real target, and setter
+            // writes (such as `list.onchange = fn`) forward with the native list as receiver so
+            // WebIDL brand checks do not throw `TypeError: Illegal invocation`.
             return new Proxy(list, {
               get(target, key) {
                 if (key === 'matches') return answer === undefined ? target.matches : answer;
@@ -767,6 +770,9 @@ enum IdentityShim {
                 if (typeof value !== 'function') return value;
                 if (!bound.has(value)) bound.set(value, value.bind(target));
                 return bound.get(value);
+              },
+              set(target, key, value) {
+                return Reflect.set(target, key, value, target);
               },
             });
           },

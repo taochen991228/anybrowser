@@ -318,6 +318,8 @@ struct ScreenGuardTests {
         (() => {
           const list = matchMedia('(width: 1280px)');
           list.addEventListener('change', () => {});
+          const handler = () => {};
+          list.onchange = handler;
           const other = matchMedia('(width: 2000px)');
           return {
             matches: list.matches, media: list.media, query: list.query,
@@ -325,6 +327,7 @@ struct ScreenGuardTests {
             proto: Object.getPrototypeOf(list) === MediaQueryList.prototype,
             add: typeof list.addEventListener,
             calls: listenerCalls.join(','),
+            onchangeSame: list.onchange === handler,
           };
         })()
         """).toDictionary() ?? [:]
@@ -335,6 +338,7 @@ struct ScreenGuardTests {
         #expect(list["proto"] as? Bool == true)
         #expect(list["add"] as? String == "function")
         #expect(list["calls"] as? String == "change")
+        #expect(list["onchangeSame"] as? Bool == true)
     }
 
     @Test("A second injection changes nothing")
@@ -452,8 +456,10 @@ struct ScreenGuardTests {
     @Test("A host connection's getters are replaced in place")
     func connectionOverride() throws {
         let context = try realm(connection: true)
+        context.evaluateScript("globalThis.__hostConnection = navigator.connection;")
         #expect(context.evaluateScript("navigator.connection.effectiveType").toString() == "slow-2g")
         context.evaluateScript(IdentityShim.script(seed: 22223, values: values(), connection: .fourG))
+        #expect(context.evaluateScript("navigator.connection === globalThis.__hostConnection").toBool())
         #expect(context.evaluateScript("navigator.connection.effectiveType").toString() == "4g")
         #expect(context.evaluateScript("navigator.connection.downlink").toDouble() == 10)
         #expect(context.evaluateScript("navigator.connection.saveData").toBool() == false)
@@ -625,6 +631,18 @@ struct ScreenGuardTests {
             get: native(function () { return queries.get(this); }), enumerable: true, configurable: true });
           define(MediaQueryList.prototype, 'query', {
             get: native(function () { return queries.get(this); }), enumerable: true, configurable: true });
+          const onchangeHandlers = new WeakMap();
+          define(MediaQueryList.prototype, 'onchange', {
+            get: native(function () {
+              if (!queries.has(this)) throw new TypeError('Illegal invocation');
+              return onchangeHandlers.get(this) ?? null;
+            }),
+            set: native(function (fn) {
+              if (!queries.has(this)) throw new TypeError('Illegal invocation');
+              onchangeHandlers.set(this, fn);
+            }),
+            enumerable: true, configurable: true,
+          });
           globalThis.listenerCalls = [];
           define(MediaQueryList.prototype, 'addEventListener', {
             value: native(function addEventListener(type) { listenerCalls.push(type); }),
